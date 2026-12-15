@@ -157,7 +157,7 @@ Each element type receives specialized enrichment:
 
 | Optimization | Mechanism |
 |-------------|-----------|
-| Vision cap (300/doc) | Limits Haiku vision calls per document (`VISION_CAP`): chosen evenly across the document, 6 in parallel (`VISION_CONCURRENCY`), none started after 300 s (`VISION_TIME_BUDGET_SECONDS`) |
+| Vision cap (300/doc) | Limits Haiku vision calls per document (`VISION_CAP`): chosen evenly across the document, 12 in parallel (`VISION_CONCURRENCY`), none started after 300 s (`VISION_TIME_BUDGET_SECONDS`) |
 | Enrichment cache | Same content across courses/semesters reuses cached descriptions |
 | Embedding cache | Same text = same vector, no redundant Bedrock calls |
 | Version tracking | Model upgrades only re-embed changed content |

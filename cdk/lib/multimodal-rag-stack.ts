@@ -483,19 +483,22 @@ export class MultimodalRagStack extends cdk.Stack {
           DB_SECRET_ARN: db.secretPathUser.secretArn,
           DB_PROXY_ENDPOINT: db.rdsProxyEndpoint,
           REGION: this.region,
-          // Parallel Titan v2 embedding calls per invocation. Each worker
-          // makes ~10 calls/s at ~60 tokens each (prod, Oct-Dec 2026), so 4
-          // use about half of the account's 300k tokens/min quota. The rest
-          // is left for chat retrieval, which embeds every student question
-          // and silently drops course material when throttled.
-          EMBED_CONCURRENCY: "4",
+          // Parallel Titan v2 embedding calls per invocation. Measured at 4
+          // workers: 2,130 calls/min (~9/s per worker, ~45 tokens each), 36%
+          // of the account's 6,000 requests/min quota, which can't be raised
+          // and is shared with chat retrieval (it embeds every student
+          // question and silently drops course material when throttled;
+          // prod chat uses <1%). 6 workers: ~55%, so one large upload fits
+          // and two at once back off (CLAUDE_HISTORY.md, 2026-12-15).
+          EMBED_CONCURRENCY: "6",
           // Vision descriptions per document (was 30): up to 300 images and
-          // raster formulas, spread across the document, 6 at a time. None
-          // starts after 300 s, keeping enrichment inside its 900 s timeout.
-          // ~$0.0035 per image with Haiku 4.5 (estimate); quota is 10,000
-          // requests/min, shared with chat (CLAUDE_HISTORY.md, 2026-12-15).
+          // raster formulas, spread across the document, 12 at a time (~1.7 s
+          // each, so ~420 calls/min: ~4% of Haiku 4.5's 10,000 requests/min and
+          // ~20% of its 5M tokens/min, shared with chat). None starts after
+          // 300 s, keeping enrichment inside its 900 s timeout. ~$0.0035 per
+          // image (estimate) (CLAUDE_HISTORY.md, 2026-12-15).
           VISION_CAP: "300",
-          VISION_CONCURRENCY: "6",
+          VISION_CONCURRENCY: "12",
           VISION_TIME_BUDGET_SECONDS: "300",
         },
       }

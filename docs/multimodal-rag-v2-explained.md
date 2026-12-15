@@ -299,7 +299,7 @@ The final layer assembles everything and generates the response.
 | **Rule-based query analysis** | 70-80% of student questions are classified instantly (free) instead of calling an AI model |
 | **Content caching** | If the same slide is used in two courses or re-uploaded next semester, it's not re-processed — the cached result is reused |
 | **Embedding caching** | Same text = same numbers. No need to re-compute embeddings for identical content |
-| **Visual cap (300/doc)** | Limits expensive vision AI calls. When a document has more images, the ones described are spread across it, 6 are described at a time, and none starts after 5 minutes. The rest get a basic description and stay searchable (was 30 until December 2026) |
+| **Visual cap (300/doc)** | Limits expensive vision AI calls. When a document has more images, the ones described are spread across it, 12 are described at a time, and none starts after 5 minutes. The rest get a basic description and stay searchable (was 30 until December 2026) |
 | **Version tracking** | When we upgrade the embedding model, only changed content is re-embedded — not everything |
 
 ---

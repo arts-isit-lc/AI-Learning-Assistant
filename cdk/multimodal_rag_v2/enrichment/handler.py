@@ -10,7 +10,7 @@ Environment variables:
 - ENRICHMENT_CACHE_TABLE: DynamoDB table for enrichment cache
 - DB_SECRET_ARN: Secrets Manager ARN for database credentials
 - DB_PROXY_ENDPOINT: RDS Proxy endpoint for pgvector
-- EMBED_CONCURRENCY: parallel embedding calls per invocation (default 4)
+- EMBED_CONCURRENCY: parallel embedding calls per invocation (default 6)
 
 Requirements: 3.1, 4.1, 5.1, 6.1
 """
@@ -432,9 +432,9 @@ _EMBED_BACKOFF_INITIAL = float(os.environ.get("EMBED_BACKOFF_INITIAL_SECONDS", "
 _MIN_EMBED_SUCCESS_RATE = float(os.environ.get("MIN_EMBED_SUCCESS_RATE", "0.5"))
 # Parallel embedding calls. One at a time, a 939-page PDF (~12,300 units at
 # 80-115 ms each) needed 16-24 min, past the 900 s timeout. The account's Titan
-# v2 quota (300k tokens/min) is shared with chat retrieval, so keep this well
-# below it; CDK sets the value (CLAUDE_HISTORY.md, 2026-12-15).
-_EMBED_CONCURRENCY = max(1, int(os.environ.get("EMBED_CONCURRENCY", "4")))
+# v2 quota (6,000 requests/min, can't be raised) is shared with chat retrieval:
+# 6 workers use ~55% of it. CDK sets the value (CLAUDE_HISTORY.md, 2026-12-15).
+_EMBED_CONCURRENCY = max(1, int(os.environ.get("EMBED_CONCURRENCY", "6")))
 
 
 def _embed_with_backoff(text: str, content_hash: str) -> list[float] | None:
@@ -610,6 +610,30 @@ def _strip_nul(value: Any) -> Any:
     return value
 
 
+# Rows per INSERT statement in _store_in_pgvector. Each row carries a 1,024-float
+# vector as text (~20 KB), so a batch is ~1 MB. Measured against Postgres 17 +
+# pgvector with the HNSW index: 9.8 ms/row one at a time, 7.8 at 50, 10.2 at 200
+# (CLAUDE_HISTORY.md, 2026-12-15).
+_INSERT_BATCH_SIZE = 50
+_RETRIEVAL_UNIT_ROW = (
+    "(%s, %s, %s, %s, %s::vector, %s, %s::jsonb, %s::jsonb, "
+    "to_tsvector('english', %s), %s, %s)"
+)
+_INSERT_RETRIEVAL_UNITS_SQL = """INSERT INTO retrieval_units
+                   (retrieval_id, parent_element_id, embedding_text, element_type,
+                    embedding, embedding_version, metadata, sibling_ids, ts_vector,
+                    file_id, module_id)
+                   VALUES {rows}
+                   ON CONFLICT (retrieval_id) DO UPDATE SET
+                    embedding_text = EXCLUDED.embedding_text,
+                    embedding = EXCLUDED.embedding,
+                    metadata = EXCLUDED.metadata,
+                    sibling_ids = EXCLUDED.sibling_ids,
+                    ts_vector = EXCLUDED.ts_vector,
+                    file_id = EXCLUDED.file_id,
+                    module_id = EXCLUDED.module_id"""
+
+
 def _store_in_pgvector(
     retrieval_units: list[RetrievalUnit],
     course_id: str,
@@ -699,7 +723,7 @@ def _store_in_pgvector(
         )
 
         # Insert each unit with embedding
-        inserted = 0
+        rows: list[tuple] = []
         for unit in units_with_embeddings:
             embedding = unit.metadata.get("embedding", [])
             if not embedding:
@@ -720,36 +744,36 @@ def _store_in_pgvector(
 
             embedding_str = f"[{','.join(str(v) for v in embedding)}]"
 
+            rows.append((
+                unit.retrieval_id,
+                unit.parent_element_id,
+                clean_embedding_text,
+                unit.element_type.value if hasattr(unit.element_type, 'value') else str(unit.element_type),
+                embedding_str,
+                unit.embedding_version,
+                json_mod.dumps(stored_metadata),
+                json_mod.dumps(unit.sibling_ids),
+                clean_embedding_text,
+                file_id,
+                module_id,
+            ))
+
+        # Multi-row INSERTs, _INSERT_BATCH_SIZE rows each, to save a proxy
+        # round trip and statement overhead per row. Most of the per-row cost
+        # is the HNSW index update, which batching can't remove
+        # (CLAUDE_HISTORY.md, 2026-12-15).
+        # retrieval_ids are UUID4s, so no statement touches one row twice
+        # (which ON CONFLICT DO UPDATE would reject). Same transaction as the
+        # DELETE above: a failure still rolls everything back.
+        for start in range(0, len(rows), _INSERT_BATCH_SIZE):
+            batch = rows[start:start + _INSERT_BATCH_SIZE]
             cur.execute(
-                """INSERT INTO retrieval_units
-                   (retrieval_id, parent_element_id, embedding_text, element_type,
-                    embedding, embedding_version, metadata, sibling_ids, ts_vector,
-                    file_id, module_id)
-                   VALUES (%s, %s, %s, %s, %s::vector, %s, %s::jsonb, %s::jsonb,
-                           to_tsvector('english', %s), %s, %s)
-                   ON CONFLICT (retrieval_id) DO UPDATE SET
-                    embedding_text = EXCLUDED.embedding_text,
-                    embedding = EXCLUDED.embedding,
-                    metadata = EXCLUDED.metadata,
-                    sibling_ids = EXCLUDED.sibling_ids,
-                    ts_vector = EXCLUDED.ts_vector,
-                    file_id = EXCLUDED.file_id,
-                    module_id = EXCLUDED.module_id""",
-                (
-                    unit.retrieval_id,
-                    unit.parent_element_id,
-                    clean_embedding_text,
-                    unit.element_type.value if hasattr(unit.element_type, 'value') else str(unit.element_type),
-                    embedding_str,
-                    unit.embedding_version,
-                    json_mod.dumps(stored_metadata),
-                    json_mod.dumps(unit.sibling_ids),
-                    clean_embedding_text,
-                    file_id,
-                    module_id,
+                _INSERT_RETRIEVAL_UNITS_SQL.format(
+                    rows=",\n                          ".join([_RETRIEVAL_UNIT_ROW] * len(batch))
                 ),
+                [value for row in batch for value in row],
             )
-            inserted += 1
+        inserted = len(rows)
 
         conn.commit()
         cur.close()

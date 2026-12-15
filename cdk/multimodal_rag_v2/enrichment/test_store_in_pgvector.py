@@ -223,3 +223,48 @@ def test_zero_embeddable_units_raises_before_any_delete(captured_sql) -> None:
 
     # No SQL at all — the guard fires before the DB connection is opened.
     assert captured_sql == []
+
+
+# ---------------------------------------------------------------------------
+# Batched inserts (CLAUDE_HISTORY.md, 2026-12-15): fewer proxy round trips; the
+# HNSW index update per row remains.
+# ---------------------------------------------------------------------------
+
+
+def _numbered_unit(i: int) -> RetrievalUnit:
+    return RetrievalUnit(
+        retrieval_id=f"ret-{i}",
+        parent_element_id=f"el-{i}",
+        embedding_text=f"unit {i}",
+        element_type=ElementType.TEXT,
+        provenance=Provenance(page_num=1, position_index=i),
+        metadata={"embedding": [0.1, 0.2, 0.3]},
+        sibling_ids=[],
+        embedding_version="titan-v2-1024",
+    )
+
+
+def test_rows_are_inserted_in_batches(captured_sql, monkeypatch) -> None:
+    monkeypatch.setattr(handler_module, "_INSERT_BATCH_SIZE", 2)
+
+    handler_module._store_in_pgvector(
+        [_numbered_unit(i) for i in range(5)],
+        course_id="course-1", module_id="module-9", file_id="uuid-batch",
+    )
+
+    # The DELETE comes first, then 3 multi-row INSERTs (2 + 2 + 1 rows).
+    assert captured_sql[0][0].strip().upper().startswith("DELETE")
+    inserts = [(s, p) for s, p in captured_sql if "INSERT INTO retrieval_units" in s]
+    assert [s.count("::vector") for s, _ in inserts] == [2, 2, 1]
+    # 11 values per row, in row order.
+    assert [len(p) for _, p in inserts] == [22, 22, 11]
+    ids = [p[k] for _, p in inserts for k in range(0, len(p), 11)]
+    assert ids == [f"ret-{i}" for i in range(5)]
+    # Every placeholder has a value.
+    assert all(s.count("%s") == len(p) for s, p in inserts)
+
+
+def test_default_batch_is_50_rows() -> None:
+    # Fastest with the HNSW index in a local Postgres 17 + pgvector test;
+    # ~20 KB of vector text per row, so ~1 MB per statement.
+    assert handler_module._INSERT_BATCH_SIZE == 50

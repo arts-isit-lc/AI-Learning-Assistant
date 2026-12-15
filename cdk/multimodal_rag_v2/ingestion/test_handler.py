@@ -409,3 +409,29 @@ class TestImageUploadReleasesBytes:
 
         assert image.content == original
         assert "image_s3_key" not in image.metadata
+
+    def test_uploads_run_in_parallel(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        import threading
+
+        barrier = threading.Barrier(4, timeout=5)
+
+        def put_object(**kwargs):
+            barrier.wait()  # BrokenBarrierError (=> failed upload) if sequential
+
+        s3 = MagicMock()
+        s3.put_object.side_effect = put_object
+        monkeypatch.setattr(handler_module, "_s3_client", s3)
+        images = []
+        for i in range(4):
+            image = self._image()
+            image.element_id = f"img-{i}"
+            images.append(image)
+        document = self._document(images[0])
+        document.elements = images
+
+        handler_module._upload_images_to_s3(document, "c", "m")
+
+        assert [img.metadata.get("image_s3_key", "").rsplit("/", 1)[-1] for img in images] == [
+            f"img-{i}.png" for i in range(4)
+        ]
+        assert all(img.content == b"" for img in images)

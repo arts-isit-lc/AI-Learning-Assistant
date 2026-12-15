@@ -544,3 +544,45 @@ Closes the items left open by the previous entry. Implemented on `dev`. The page
   - Embeddings: 350.8 s for 12,460 units, 4 workers, 100% succeeded.
   - **pgvector storage: 284.7 s**, about 23 ms per row. It inserts one row at a time through the proxy, and the earlier capacity estimate (1,000–1,400 pages) left it out.
   - **With this, 1,000 pages is about the ceiling, not a margin.** Batching the inserts would leave room.
+
+## 2026-12-15 — Finding: where the large-PDF time goes (939 pages, dev)
+
+Measured on the dev run (ingestion 302.8 s, enrichment 730.8 s), with CloudWatch and a local profile of the same PDF (PyMuPDF 1.25.5, Python 3.12).
+
+- **Ingestion extraction (273.6 s):**
+  - `page.find_tables()` is **82%** of extraction locally (73 of 89 s). It runs on all 939 pages and finds 61 tables, all on pages with at least 2 horizontal and 2 vertical lines. The other steps are small: `get_text` 8%, image fitting 7%, page renders and `get_drawings` under 1% each.
+  - The slowest pages, the index (pages 920–939), take 2.5–3.4 s each locally: about 270 horizontal lines, no vertical lines, and 5 large rectangles, but no tables.
+  - **A pre-check on line and rectangle counts would skip only about 19% of table time.** The rectangles' sides count as table edges, so the index pages still qualify.
+  - Lambda ran about 3× slower than the local profile (274 s against 89 s).
+  - PyMuPDF isn't thread-safe and `find_tables` is pure Python, so only separate processes give real parallelism. Lambda has no `/dev/shm`, so that means `multiprocessing.Process` with `Pipe`, not `Pool` or `ProcessPoolExecutor`. Lambda's vCPUs scale with memory: about 1.15 at 2,048 MB, 6 at 10,240 MB.
+- **Image upload (about 27 s):** 710 `put_object` calls run one after another.
+- **Embeddings (350.8 s):**
+  - Titan v2's own latency is about **50 ms**, but each unit took about 113 ms per worker. The rest is our overhead: a DynamoDB cache get and put per unit (the gateway endpoint is already in place), plus serialization.
+  - Rate: 2,130 calls/min, about 95k tokens/min, about 45 tokens per call, 0 throttles.
+  - **The Titan v2 quotas can't be raised** (6,000 requests/min, 300k tokens/min; `Adjustable: False`). Requests are the binding limit, so 12,460 units need at least about 2.1 min even at 100% of the quota, which is shared with chat. Faster embedding always means a bigger share of the quota.
+- **pgvector storage (284.7 s):** one `INSERT` per row through the proxy, about 23 ms each. The dev database (t4g.micro) averaged only 22–30% CPU, with write IOPS of 40–90, so most of the time is round trips and per-statement overhead, not database work.
+- **Vision (85 s):** 300 calls at about 1.7 s, 6 at a time. Haiku 4.5's quota (10,000 requests/min, 5M tokens/min) has plenty of headroom.
+
+## 2026-12-15 — Decision: faster vision, embedding, image upload and row inserts; correction: storage time is the HNSW index, not round trips
+
+Implemented on `dev`, not yet deployed.
+
+- **Vision: 12 calls at a time** (was 6). That's about 420 calls/min: about 4% of Haiku 4.5's 10,000 requests/min and about 20% of its 5M tokens/min, both shared with chat. Expected: 85 s → about 45 s.
+- **Embeddings: 6 workers** (was 4). Expected: about 55% of the Titan request quota during one large upload, and 351 s → about 235 s, assuming throughput scales with workers. Two large uploads at once will hit throttling, and the existing backoff handles it.
+- **Image uploads: 8 at a time** (was one by one). The boto3 client is thread-safe, and each task touches only its own element. Expected: 27 s → about 4 s.
+- **Row inserts: multi-row `INSERT`s of 50 rows**, same transaction and same `ON CONFLICT`. `retrieval_id`s are UUID4s, so no statement touches one row twice.
+  - **Checked against a real database** (local Postgres 17.12 + pgvector, with the initializer's table and indexes): NUL stripping, the re-ingest DELETE+INSERT, the `ON CONFLICT` update and vector search all behave as before.
+
+**Correction to the 2026-12-15 timing finding:** that entry blamed the 23 ms per row on round trips and statement overhead, because the dev database showed only 22–30% CPU. Wrong. One connection is one Postgres backend on one core (so 22–30% of 2 vCPUs is about half a core), plus disk reads for index pages. Locally, 2,000 rows added to a 3,000-row table, in ms per row:
+
+| | 1 row/statement | 50 rows | 200 rows |
+|---|---|---|---|
+| Without HNSW | 3.4 | 2.2 | 1.5 |
+| With HNSW | 9.8 | 7.8 | 10.2 |
+
+The **HNSW index update dominates**, and batching can't remove it. On dev's t4g.micro (Graviton2, 1 GB RAM) it costs more than on a laptop. **Expected storage time with batching: 285 s → roughly 230–250 s, not the 30–60 s first estimated.** The batching saving in AWS is larger than in a local test, because each statement also saves a proxy and TLS round trip; the dev re-test will tell.
+
+**Real levers for storage and embeddings, not done:**
+- **Fewer, larger chunks.** This PDF produced 12,460 units at about 45 tokens each, essentially one per PDF text block. Merging adjacent blocks to a typical RAG chunk size would cut both embedding calls (requests/min is the binding quota) and HNSW inserts several-fold. But it changes retrieval granularity and answer quality, so it needs the eval harness first.
+- **A larger database instance.** Prod is t3.medium (t4g.small after the P2.1 rebuild), so prod storage times will differ from dev's micro.
+- **Parallel insert connections** are rejected: they would give up the single DELETE+INSERT transaction that keeps a file's existing vectors when a write fails (H5).

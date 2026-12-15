@@ -39,7 +39,7 @@ logger = Logger(service="multimodal-rag-enrichment")
 # parallel, and none starts after the time budget, which keeps enrichment
 # inside its 900 s timeout. The cap was 30 until 2026-12-15.
 VISUAL_CAP: int = int(os.environ.get("VISION_CAP", "300"))
-VISION_CONCURRENCY: int = max(1, int(os.environ.get("VISION_CONCURRENCY", "6")))
+VISION_CONCURRENCY: int = max(1, int(os.environ.get("VISION_CONCURRENCY", "12")))
 VISION_TIME_BUDGET_SECONDS: float = float(os.environ.get("VISION_TIME_BUDGET_SECONDS", "300"))
 BACKOFF_INITIAL_DELAY: float = 1.0
 BACKOFF_MULTIPLIER: float = 2.0

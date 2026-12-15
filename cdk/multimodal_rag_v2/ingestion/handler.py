@@ -12,6 +12,7 @@ import json
 import os
 import time
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 # X-Ray bootstrap block (before other module-level code)
@@ -87,24 +88,30 @@ def _get_file_extension(filename: str) -> str:
     return ext.lstrip(".").lower()
 
 
+# Parallel image uploads: one at a time, 710 images took ~27 s
+# (CLAUDE_HISTORY.md, 2026-12-15). The boto3 client is thread-safe.
+_IMAGE_UPLOAD_CONCURRENCY = 8
+
+
 def _upload_images_to_s3(document_ir, course_id: str, module_id: str) -> None:
     """Upload extracted images to S3 and store the S3 key in element metadata.
 
     Images are stored at: images/{course_id}/{module_id}/{element_id}.png
     The S3 key is added to element.metadata["image_s3_key"] so the enrichment
     pipeline can pass it through to retrieval_units for image escalation.
+    Uploads run _IMAGE_UPLOAD_CONCURRENCY at a time; each task touches only
+    its own element.
 
     Best-effort: logs failures per image but continues processing.
     """
     from ..models.data_models import ElementType
 
-    image_count = 0
-    for element in document_ir.elements:
-        if element.element_type != ElementType.IMAGE:
-            continue
-        if not isinstance(element.content, bytes):
-            continue
+    images = [
+        element for element in document_ir.elements
+        if element.element_type == ElementType.IMAGE and isinstance(element.content, bytes)
+    ]
 
+    def upload(element) -> bool:
         s3_key = f"images/{course_id}/{module_id}/{element.element_id}.png"
         try:
             _s3_client.put_object(
@@ -113,22 +120,31 @@ def _upload_images_to_s3(document_ir, course_id: str, module_id: str) -> None:
                 Body=element.content,
                 ContentType="image/png",
             )
-            element.metadata["image_s3_key"] = f"s3://{IR_BUCKET_NAME}/{s3_key}"
-            # The S3 object is now the image's only copy: the IR stores this key
-            # instead of base64 bytes, and enrichment fetches the image only if
-            # it describes it. Releasing the bytes here keeps an image-heavy
-            # document from holding every image until the IR is persisted
-            # (CLAUDE_HISTORY.md, 2026-12-15).
-            element.content = b""
-            image_count += 1
         except Exception:
             logger.warning(
                 "Failed to upload image to S3, continuing",
                 extra={"element_id": element.element_id, "s3_key": s3_key},
             )
+            return False
+        element.metadata["image_s3_key"] = f"s3://{IR_BUCKET_NAME}/{s3_key}"
+        # The S3 object is now the image's only copy: the IR stores this key
+        # instead of base64 bytes, and enrichment fetches the image only if
+        # it describes it. Releasing the bytes here keeps an image-heavy
+        # document from holding every image until the IR is persisted
+        # (CLAUDE_HISTORY.md, 2026-12-15).
+        element.content = b""
+        return True
+
+    image_count = 0
+    if images:
+        with ThreadPoolExecutor(max_workers=min(_IMAGE_UPLOAD_CONCURRENCY, len(images))) as pool:
+            image_count = sum(pool.map(upload, images))
 
     if image_count > 0:
-        logger.info("Images uploaded to S3", extra={"image_count": image_count})
+        logger.info(
+            "Images uploaded to S3",
+            extra={"image_count": image_count, "failed_count": len(images) - image_count},
+        )
     else:
         logger.info("No image elements found in document IR")
 

@@ -22,15 +22,15 @@ describe('large document limits', () => {
     expect(ingestion?.timeoutSeconds).toBe(900);
   });
 
-  test('enrichment embeds with 4 workers and describes up to 300 images, 6 at a time', () => {
+  test('enrichment embeds with 6 workers and describes up to 300 images, 12 at a time', () => {
     ragTemplate.hasResourceProperties('AWS::Lambda::Function', {
       FunctionName: 'Test-MultimodalRagStack-ragEnrichmentFunction',
       Timeout: 900,
       Environment: {
         Variables: Match.objectLike({
-          EMBED_CONCURRENCY: '4',
+          EMBED_CONCURRENCY: '6',
           VISION_CAP: '300',
-          VISION_CONCURRENCY: '6',
+          VISION_CONCURRENCY: '12',
           VISION_TIME_BUDGET_SECONDS: '300',
         }),
       },
