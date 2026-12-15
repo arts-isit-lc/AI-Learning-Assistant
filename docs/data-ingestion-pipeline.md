@@ -353,7 +353,7 @@ Persisting the IR decouples **parsing** from **enrichment**:
 | Anything else | `Exception` | **500** (`Internal error: {type}`) |
 | Success | — | **200** (`file_id`, `ir_s3_path`, `element_count`) |
 
-Every failure the handler catches marks the file `failed` with a short, instructor-facing reason in `Module_Files.metadata.processing_error` (for example, "This PDF has 1200 pages; the limit is 1000. …"); the status API returns it for failed files and the upload wizard shows it. Crashes the handler can't catch (timeout, out of memory) reach `ragIngestionFailureFunction` through the async on-failure destination, with no retries, and get a reason too. The same function empties the enrichment dead-letter queue, so a file whose enrichment fails 3 times is marked `failed` instead of staying `enriching`.
+Every failure the handler catches marks the file `failed` with a short, instructor-facing reason in `Module_Files.processing_error` (for example, "This PDF has 1200 pages; the limit is 1000. …"); the status API returns it for failed files and the upload wizard shows it. Crashes the handler can't catch (timeout, out of memory) reach `ragIngestionFailureFunction` through the async on-failure destination, with no retries, and get a reason too. The same function empties the enrichment dead-letter queue, so a file whose enrichment fails 3 times is marked `failed` instead of staying `enriching`.
 
 **Two layers of resilience:**
 - **Element-level** (inside adapters): a bad page/slide/shape/image/table is logged and skipped; the rest of the document still yields elements. (This is the core V2 improvement over V1, where one bad page killed the whole document.)

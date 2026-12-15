@@ -111,17 +111,17 @@ def _module_files_updates(recorder):
     return [(s, p) for s, p in recorder if "UPDATE" in s and "Module_Files" in s]
 
 
-def test_mark_failed_stores_the_reason_in_metadata(monkeypatch):
+def test_mark_failed_stores_the_reason_in_its_own_column(monkeypatch):
     recorder: list[tuple] = []
     _patch_db(monkeypatch, recorder, rowcount=1)
 
     ps.mark_failed(_UUID, "This PDF has 1200 pages; the limit is 1000.")
 
     [(sql, params)] = _module_files_updates(recorder)
-    assert "processing_status = %s" in sql
-    # Merged into the existing metadata, not replacing it.
-    assert "COALESCE(metadata, '{}'::jsonb)" in sql
-    assert "jsonb_build_object('processing_error', %s::text)" in sql
+    assert "processing_status = %s, processing_error = %s" in sql
+    # Never through metadata: it's TEXT in live databases and may hold plain
+    # text, so JSON operators on it fail (CLAUDE_HISTORY.md, 2026-12-15).
+    assert "metadata" not in sql
     assert sql.rstrip().endswith("WHERE file_id = %s")
     assert params == ("failed", "This PDF has 1200 pages; the limit is 1000.", _UUID)
 

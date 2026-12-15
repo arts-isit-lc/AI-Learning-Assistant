@@ -179,7 +179,8 @@ def handler(event, context):
                 "content_hash" text,
                 "processing_status" text DEFAULT 'pending',
                 "last_processed_at" timestamptz,
-                "chunk_count" integer
+                "chunk_count" integer,
+                "processing_error" text
             );
 
             -- ─── Student_Modules ──────────────────────────────────────────────────
@@ -337,6 +338,11 @@ def handler(event, context):
             ALTER TABLE "Module_Files" ADD COLUMN IF NOT EXISTS "processing_status" text DEFAULT 'pending';
             ALTER TABLE "Module_Files" ADD COLUMN IF NOT EXISTS "last_processed_at" timestamptz;
             ALTER TABLE "Module_Files" ADD COLUMN IF NOT EXISTS "chunk_count" integer;
+            -- Why a file's processing failed, for the upload wizard (set by the
+            -- RAG pipeline with processing_status='failed'). Its own column
+            -- because live "metadata" is TEXT and may hold plain text, so it
+            -- can't be read or merged as JSON (CLAUDE_HISTORY.md, 2026-12-15).
+            ALTER TABLE "Module_Files" ADD COLUMN IF NOT EXISTS "processing_error" text;
             -- Per-instructor OCELIA access flag (backend track B4). Gates an
             -- instructor's access to a course independently of the course-wide
             -- course_student_access flag. Defaults TRUE so existing instructor

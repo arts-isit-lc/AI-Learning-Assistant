@@ -518,3 +518,22 @@ class TestCredentialsStableAcrossRuns:
         assert "dbSecret = None" in src
         assert "connection = None" in src
         assert "dbSecret = getDbSecret()\nconnection = createConnection()" not in src
+
+
+class TestModuleFilesProcessingError:
+    """Module_Files.processing_error holds why a file failed, for the upload
+    wizard. It was first stored as metadata->>'processing_error', but live
+    "metadata" is TEXT (it drifted from the jsonb in CREATE TABLE) and may hold
+    plain text, so the status query failed on every poll in dev and the wizard
+    stuck at "Queued" (CLAUDE_HISTORY.md, 2026-12-15). Like every later column,
+    it must also be added by the idempotent backfill to reach existing databases.
+    """
+
+    def test_declared_in_create_table(self):
+        src = _source()
+        create = src[src.index('CREATE TABLE IF NOT EXISTS "Module_Files"'):]
+        create = create[: create.index(");")]
+        assert '"processing_error" text' in create
+
+    def test_backfilled_on_existing_databases(self):
+        assert 'ALTER TABLE "Module_Files" ADD COLUMN IF NOT EXISTS "processing_error" text;' in _source()

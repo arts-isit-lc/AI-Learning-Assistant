@@ -230,15 +230,16 @@ describe("instructorFunction — centralized access gate (module_id routes)", ()
   });
 
   it("file_processing_statuses returns why a failed file failed, and only for failed files", async () => {
-    // The RAG pipeline stores the reason in Module_Files.metadata; the wizard
-    // shows it under "Processing failed" (CLAUDE_HISTORY.md, 2026-12-15).
+    // The RAG pipeline stores the reason in Module_Files.processing_error; the
+    // wizard shows it under "Processing failed" (CLAUDE_HISTORY.md, 2026-12-15).
     mockSql.queueResult([{ is_draft: true, has_access: false }]).queueResult([]);
     await handler(
       makeEvent("GET", "/instructor/file_processing_statuses", { module_id: VALID_UUID })
     );
     const statusQuery = mockSql.calls[1];
-    expect(statusQuery).toContain("metadata->>'processing_error'");
     expect(statusQuery).toContain("WHEN processing_status = 'failed'");
-    expect(statusQuery).toContain("AS processing_error");
+    expect(statusQuery).toContain("THEN processing_error END AS processing_error");
+    // Never through metadata: it's TEXT in live databases, so `->>` fails there.
+    expect(statusQuery).not.toContain("metadata");
   });
 });

@@ -515,3 +515,32 @@ Closes the items left open by the previous entry. Implemented on `dev`. The page
   - MultimodalRagStack: the DLQ trigger and its permissions, the DLQ visibility timeout, the new environment variables, ingestion's timeout and retries, and a new image for ingestion, its failure function, enrichment and retrieval.
   - ObservabilityStack: the enrichment DLQ alarm replaced, and the dashboard reference updated.
   - ApiGatewayStack: the 7 shared-zip functions.
+
+## 2026-12-15 — Finding: the failure reason broke the status API in dev (live `metadata` is TEXT); the large PDF itself finished
+
+**Symptom (dev, after deploying the previous entry's changes at 22:18 UTC):** the wizard stayed at "Queued…" for the 939-page PDF, although ingestion and enrichment both ran.
+
+**Root cause:**
+- The status query read the reason with `metadata->>'processing_error'`. In live databases `Module_Files.metadata` is **TEXT**, not the `jsonb` declared in `CREATE TABLE`, and legacy rows may hold plain text.
+- Every poll failed with `PostgresError: operator does not exist: text ->> unknown` (179 errors in 20 min). The wizard never received a status, so it kept its initial "Queued".
+- `mark_failed`'s `COALESCE(metadata, '{}'::jsonb) || …` would have failed in the same way. Because status writes are best-effort, a failed file would silently never have been marked `failed`.
+- The drift was already documented (`initializer.py` backfill comment; `instructorFunction.js`, "metadata column is TEXT"), but the previous entry missed it. The unit tests mock the database and only check SQL text.
+
+**Fix:**
+- The reason now has its own nullable column, `Module_Files.processing_error text`, declared in `CREATE TABLE` and added by the initializer's idempotent `ADD COLUMN IF NOT EXISTS` backfill. This supersedes the previous entry's "stored in `metadata`, no schema change".
+- `mark_failed` writes `processing_error`, and the status API returns it only for `failed` files.
+- Tests now assert that neither statement touches `metadata`, and that the initializer declares and backfills the column.
+
+**Deploy order:**
+- **Deploy `AILA-DBFlowStack` alone first** (`--exclusively`). Its initializer re-runs because `initializer.py` changed, and adds the column. Re-running is idempotent (ADR-017).
+- Then deploy the other stacks.
+- `cdk deploy --all` would deploy ApiGatewayStack and MultimodalRagStack before DBFlowStack, leaving a window in which the status query and `mark_failed` reference a missing column.
+
+**The large PDF itself finished in dev.** Upload to `complete` took 17.3 min. The database reached `ingesting`, `enriching` and then `complete`; only the display broke.
+- **Ingestion: 302.8 s** of 900, peak memory 520 MB. The old 300 s limit would have killed it.
+  - Extraction 273.6 s, image upload about 27 s; persisting the IR was near-instant now that it holds image keys instead of bytes.
+- **Enrichment: 730.8 s of 900 s (81%)**, peak memory 714 MB; loading the IR took 0.28 s.
+  - Vision: 85 s wall clock for 300 calls (about 1.7 s each, 6 in parallel); 410 of the 710 images were over the cap.
+  - Embeddings: 350.8 s for 12,460 units, 4 workers, 100% succeeded.
+  - **pgvector storage: 284.7 s**, about 23 ms per row. It inserts one row at a time through the proxy, and the earlier capacity estimate (1,000–1,400 pages) left it out.
+  - **With this, 1,000 pages is about the ceiling, not a margin.** Batching the inserts would leave room.

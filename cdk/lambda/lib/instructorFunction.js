@@ -1826,12 +1826,13 @@ exports.handler = async (event) => {
           }
 
           try {
-            // processing_error: why a failed file failed, for the wizard
-            // (set by the RAG pipeline in metadata; CLAUDE_HISTORY.md, 2026-12-15).
+            // processing_error: why a failed file failed, for the wizard (set
+            // by the RAG pipeline; CLAUDE_HISTORY.md, 2026-12-15). Its own column:
+            // "metadata" is TEXT in live databases, so JSON operators fail on it.
             const files = await sqlConnection`
               SELECT file_id, filename, processing_status, chunk_count, last_processed_at,
                      CASE WHEN processing_status = 'failed'
-                          THEN metadata->>'processing_error' END AS processing_error
+                          THEN processing_error END AS processing_error
               FROM "Module_Files"
               WHERE module_id = ${moduleId}
               ORDER BY filename ASC;

@@ -44,9 +44,11 @@ def set_processing_status(file_id: str, status: str) -> None:
 def mark_failed(file_id: str, reason: str, *, unless_complete: bool = False) -> None:
     """Mark a file 'failed' and record why, for the instructor (best-effort).
 
-    The reason is stored in ``Module_Files.metadata.processing_error`` (other
-    metadata keys are kept). The status API returns it for failed files, and
-    the upload wizard shows it under "Processing failed".
+    The reason is stored in ``Module_Files.processing_error``. The status API
+    returns it for failed files, and the upload wizard shows it under
+    "Processing failed". (Not in ``metadata``: that column is TEXT in live
+    databases and may hold plain text, so JSON operators fail on it;
+    CLAUDE_HISTORY.md, 2026-12-15.)
 
     Args:
         file_id: Canonical ``Module_Files.file_id`` UUID.
@@ -58,9 +60,7 @@ def mark_failed(file_id: str, reason: str, *, unless_complete: bool = False) -> 
             failed one.
     """
     sql = (
-        'UPDATE "Module_Files" SET processing_status = %s, '
-        "metadata = COALESCE(metadata, '{}'::jsonb) "
-        "|| jsonb_build_object('processing_error', %s::text) "
+        'UPDATE "Module_Files" SET processing_status = %s, processing_error = %s '
         "WHERE file_id = %s"
     )
     if unless_complete:
