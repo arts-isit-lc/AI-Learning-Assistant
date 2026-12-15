@@ -12,6 +12,7 @@ DynamoDB schema:
 from __future__ import annotations
 
 import os
+import threading
 from typing import Any
 
 import boto3
@@ -32,6 +33,12 @@ class EmbeddingCache:
     - get(): catches all exceptions, logs warning, returns None (cache miss)
     - put(): catches all exceptions, logs warning, continues (no retry)
     - Cache errors never propagate to the caller.
+
+    Thread safety: a boto3 resource (and its Table) must not be shared across
+    threads, and enrichment embeds from a thread pool. The thread that builds
+    the cache keeps the table created here; any other thread builds its own
+    from a new boto3 session on first use. An injected resource (tests) is
+    used by every thread.
     """
 
     def __init__(
@@ -46,8 +53,20 @@ class EmbeddingCache:
             dynamodb_resource: Optional boto3 DynamoDB resource for DI/testing.
         """
         self._table_name = table_name or EMBEDDING_CACHE_TABLE
+        self._injected_resource = dynamodb_resource
+        self._local = threading.local()
         resource = dynamodb_resource or boto3.resource("dynamodb")
-        self._table = resource.Table(self._table_name)
+        self._local.table = resource.Table(self._table_name)
+
+    @property
+    def _table(self) -> Any:
+        """This thread's DynamoDB Table (see the class docstring)."""
+        table = getattr(self._local, "table", None)
+        if table is None:
+            resource = self._injected_resource or boto3.session.Session().resource("dynamodb")
+            table = resource.Table(self._table_name)
+            self._local.table = table
+        return table
 
     def get(self, content_hash: str, embedding_version: str) -> list[float] | None:
         """Look up a cached embedding by composite key.

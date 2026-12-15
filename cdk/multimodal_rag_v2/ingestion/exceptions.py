@@ -45,3 +45,21 @@ class ExtractionFailureError(Exception):
         if reason:
             message += f" — {reason}"
         super().__init__(message)
+
+
+class PageLimitExceededError(Exception):
+    """Raised when a PDF has more pages than ingestion accepts (MAX_PDF_PAGES).
+
+    Checked right after the PDF opens, before extraction, so the instructor is
+    told within seconds instead of after a long run that fails anyway
+    (CLAUDE_HISTORY.md, 2026-12-15).
+    """
+
+    def __init__(self, page_count: int, max_pages: int, file_key: str = "") -> None:
+        self.page_count = page_count
+        self.max_pages = max_pages
+        self.file_key = file_key
+        message = f"PDF has {page_count} pages; the limit is {max_pages}"
+        if file_key:
+            message += f" for file: {file_key}"
+        super().__init__(message)

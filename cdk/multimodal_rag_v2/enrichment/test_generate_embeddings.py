@@ -11,6 +11,8 @@ The module-level `embedding_generator` singleton and `time.sleep` are patched.
 
 from __future__ import annotations
 
+import threading
+
 import pytest
 
 from ..models.data_models import ElementType, Provenance, RetrievalUnit
@@ -130,3 +132,73 @@ def test_threshold_is_configurable(use_embedder, monkeypatch):
     units = [_unit("u1"), _unit("u2")]
 
     handler_module._generate_embeddings(units)  # must not raise
+
+
+# ---------------------------------------------------------------------------
+# Parallel embedding (CLAUDE_HISTORY.md, 2026-12-15)
+# ---------------------------------------------------------------------------
+
+
+class _ConcurrencyProbe:
+    """Fake embedder that records how many calls are in flight at once.
+
+    Each call holds for `hold_s` (a real wait: time.sleep is patched out), so
+    workers that can overlap do. With `barrier_parties`, a call only succeeds
+    once that many calls are in flight together, which proves parallelism.
+    """
+
+    def __init__(self, *, hold_s=0.05, barrier_parties=None) -> None:
+        self.hold_s = hold_s
+        self.barrier = (
+            threading.Barrier(barrier_parties, timeout=5) if barrier_parties else None
+        )
+        self._lock = threading.Lock()
+        self.in_flight = 0
+        self.max_in_flight = 0
+
+    def generate(self, text, content_hash):
+        with self._lock:
+            self.in_flight += 1
+            self.max_in_flight = max(self.max_in_flight, self.in_flight)
+        try:
+            if self.barrier is not None:
+                self.barrier.wait()
+            threading.Event().wait(self.hold_s)
+            return [float(text[1:])]  # "u7" -> [7.0]: ties the vector to its unit
+        finally:
+            with self._lock:
+                self.in_flight -= 1
+
+
+def test_embeds_units_in_parallel(use_embedder, monkeypatch):
+    # Sequential calls would time out at the barrier and all fail (=> raise).
+    monkeypatch.setattr(handler_module, "_EMBED_CONCURRENCY", 4)
+    use_embedder(_ConcurrencyProbe(barrier_parties=4))
+    units = [_unit(f"u{i}") for i in range(4)]
+
+    handler_module._generate_embeddings(units)
+
+    assert all("embedding" in u.metadata for u in units)
+
+
+def test_parallel_embeddings_stay_with_their_units(use_embedder, monkeypatch):
+    monkeypatch.setattr(handler_module, "_EMBED_CONCURRENCY", 4)
+    use_embedder(_ConcurrencyProbe(hold_s=0.001))
+    units = [_unit(f"u{i}") for i in range(40)]
+
+    handler_module._generate_embeddings(units)
+
+    for i, unit in enumerate(units):
+        assert unit.metadata["embedding"] == [float(i)]
+        assert unit.metadata["embedding_version"]
+
+
+def test_concurrency_is_capped(use_embedder, monkeypatch):
+    # The cap protects the account's shared Titan quota (chat retrieval).
+    monkeypatch.setattr(handler_module, "_EMBED_CONCURRENCY", 2)
+    probe = use_embedder(_ConcurrencyProbe())
+    units = [_unit(f"u{i}") for i in range(8)]
+
+    handler_module._generate_embeddings(units)
+
+    assert probe.max_in_flight == 2

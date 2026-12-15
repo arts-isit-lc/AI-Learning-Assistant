@@ -97,3 +97,48 @@ class TestEnrichSendsDetectedMediaType:
         client = _mock_bedrock_client()
         VisionService(client).enrich(_img_element(PNG))
         assert _sent_media_type(client) == "image/png"
+
+
+# ---------------------------------------------------------------------------
+# Images the IR stores by reference (CLAUDE_HISTORY.md, 2026-12-15)
+# ---------------------------------------------------------------------------
+
+
+def _sent_image_bytes(client) -> bytes:
+    import base64
+
+    body = json.loads(client.invoke_model.call_args.kwargs["body"])
+    return base64.b64decode(body["messages"][0]["content"][0]["source"]["data"])
+
+
+class TestImagesFetchedFromS3:
+    def test_image_with_empty_content_is_fetched_by_its_key(self):
+        client = _mock_bedrock_client()
+        s3 = MagicMock()
+        s3.get_object.return_value = {"Body": io.BytesIO(JPEG)}
+        element = _img_element(
+            b"", metadata={"image_s3_key": "s3://ir-bucket/images/c/m/img-1.png"}
+        )
+
+        VisionService(client, s3_client=s3).enrich(element)
+
+        s3.get_object.assert_called_once_with(Bucket="ir-bucket", Key="images/c/m/img-1.png")
+        assert _sent_image_bytes(client) == JPEG
+        assert _sent_media_type(client) == "image/jpeg"
+
+    def test_image_with_bytes_is_not_fetched(self):
+        client = _mock_bedrock_client()
+        s3 = MagicMock()
+        element = _img_element(PNG, metadata={"image_s3_key": "s3://ir-bucket/images/x.png"})
+
+        VisionService(client, s3_client=s3).enrich(element)
+
+        s3.get_object.assert_not_called()
+        assert _sent_image_bytes(client) == PNG
+
+    def test_image_with_neither_bytes_nor_key_raises(self):
+        # The router turns this into the fallback description.
+        import pytest
+
+        with pytest.raises(ValueError):
+            VisionService(_mock_bedrock_client(), s3_client=MagicMock()).enrich(_img_element(b""))

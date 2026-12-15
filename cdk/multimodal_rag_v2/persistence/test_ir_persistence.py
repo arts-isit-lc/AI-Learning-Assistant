@@ -427,3 +427,63 @@ class TestEmptyDocument:
         loaded = persistence.load("CS101", "module1", "file-abc")
         assert loaded.elements == []
         assert loaded.element_count == {}
+
+
+# ---------------------------------------------------------------------------
+# Images stored in S3 are referenced, not embedded (CLAUDE_HISTORY.md, 2026-12-15)
+# ---------------------------------------------------------------------------
+
+
+_IR_KEY = f"CS101/module1/file-abc/ir_v{IR_VERSION}/document_ir.json"
+_IMAGE_S3_KEY = "s3://test-ir-bucket/images/CS101/module1/elem-img-001.png"
+
+
+def _uploaded_image_element(content: bytes = b"") -> IRElement:
+    element = _make_image_element(content=content)
+    element.metadata["image_s3_key"] = _IMAGE_S3_KEY
+    return element
+
+
+class TestImagesStoredInS3:
+    def test_uploaded_image_is_stored_as_a_reference(
+        self, persistence: IRPersistence, fake_s3: FakeS3Client
+    ) -> None:
+        # Even if the bytes are still in memory, the IR doesn't embed them.
+        persistence.persist(_make_document_ir(elements=[_uploaded_image_element(b"\x89PNG" * 1000)]))
+
+        el_data = json.loads(fake_s3._store["test-ir-bucket"][_IR_KEY])["elements"][0]
+        assert el_data["content_in_s3"] is True
+        assert el_data["content"] == ""
+        assert el_data["metadata"]["image_s3_key"] == _IMAGE_S3_KEY
+
+    def test_uploaded_image_loads_with_empty_bytes_and_its_key(
+        self, persistence: IRPersistence
+    ) -> None:
+        persistence.persist(_make_document_ir(elements=[_uploaded_image_element()]))
+
+        loaded = persistence.load("CS101", "module1", "file-abc")
+        image = loaded.elements[0]
+        assert image.content == b""
+        assert image.metadata["image_s3_key"] == _IMAGE_S3_KEY
+
+    def test_image_whose_upload_failed_is_still_embedded(
+        self, persistence: IRPersistence, fake_s3: FakeS3Client
+    ) -> None:
+        # No image_s3_key (the best-effort upload failed): keep the bytes inline.
+        persistence.persist(_make_document_ir(elements=[_make_image_element()]))
+
+        el_data = json.loads(fake_s3._store["test-ir-bucket"][_IR_KEY])["elements"][0]
+        assert el_data["content_in_s3"] is False
+        assert base64.b64decode(el_data["content"]) == _make_image_element().content
+
+    def test_ir_from_before_the_change_still_loads(
+        self, persistence: IRPersistence, fake_s3: FakeS3Client
+    ) -> None:
+        # Older IRs have no content_in_s3 field and embed the image.
+        persistence.persist(_make_document_ir(elements=[_make_image_element()]))
+        data = json.loads(fake_s3._store["test-ir-bucket"][_IR_KEY])
+        del data["elements"][0]["content_in_s3"]
+        fake_s3._store["test-ir-bucket"][_IR_KEY] = json.dumps(data).encode("utf-8")
+
+        loaded = persistence.load("CS101", "module1", "file-abc")
+        assert loaded.elements[0].content == _make_image_element().content

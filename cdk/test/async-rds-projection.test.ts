@@ -29,8 +29,18 @@ describe('#8 async RDS projection infrastructure', () => {
   });
 
   test('the consumer is triggered by an SQS event source mapping', () => {
-    // Two SQS-driven mappings in this stack: enrichment + rds projection.
-    ragTemplate.resourceCountIs('AWS::Lambda::EventSourceMapping', 2);
+    // Three SQS-driven mappings in this stack: enrichment, rds projection, and
+    // the failure function on the enrichment DLQ (CLAUDE_HISTORY.md, 2026-12-15).
+    ragTemplate.resourceCountIs('AWS::Lambda::EventSourceMapping', 3);
+    const functionsByName = ragTemplate.findResources('AWS::Lambda::Function');
+    const targets = Object.values(ragTemplate.findResources('AWS::Lambda::EventSourceMapping')).map(
+      (m) => functionsByName[m.Properties.FunctionName.Ref].Properties.FunctionName
+    );
+    expect(targets.sort()).toEqual([
+      'Test-MultimodalRagStack-rdsProjectionConsumerFunction',
+      'Test-MultimodalRagStack-ragEnrichmentFunction',
+      'Test-MultimodalRagStack-ragIngestionFailureFunction',
+    ].sort());
   });
 
   test('chatbotV2 env carries the queue URL and ASYNC_RDS_PROJECTION (dev on)', () => {

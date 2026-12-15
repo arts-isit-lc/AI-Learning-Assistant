@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from unittest.mock import patch
 
 import pytest
@@ -21,6 +22,7 @@ from .element_router import (
     _create_fallback,
     _is_raster_formula,
     _is_throttling_error,
+    _spread,
 )
 
 
@@ -84,17 +86,24 @@ class FakeTextChunker:
 
 
 class FakeVisionService:
-    """Fake VisionService that returns a single EnrichedElement."""
+    """Fake VisionService that returns a single EnrichedElement.
+
+    Thread-safe: the router calls it from a thread pool.
+    """
 
     def __init__(self, fail: bool = False, throttle_times: int = 0) -> None:
         self._fail = fail
         self._throttle_times = throttle_times
+        self._lock = threading.Lock()
         self.call_count = 0
 
     def enrich(self, element: IRElement) -> EnrichedElement:
-        self.call_count += 1
-        if self._throttle_times > 0:
-            self._throttle_times -= 1
+        with self._lock:
+            self.call_count += 1
+            throttle = self._throttle_times > 0
+            if throttle:
+                self._throttle_times -= 1
+        if throttle:
             raise _make_throttling_error()
         if self._fail:
             raise RuntimeError("VisionService failed")
@@ -102,14 +111,16 @@ class FakeVisionService:
 
 
 class FakeFormulaService:
-    """Fake FormulaService."""
+    """Fake FormulaService (thread-safe: raster formulas run in the vision pool)."""
 
     def __init__(self, fail: bool = False) -> None:
         self._fail = fail
+        self._lock = threading.Lock()
         self.call_count = 0
 
     def enrich(self, element: IRElement) -> EnrichedElement:
-        self.call_count += 1
+        with self._lock:
+            self.call_count += 1
         if self._fail:
             raise RuntimeError("FormulaService failed")
         return _make_enriched(element)
@@ -157,12 +168,14 @@ def _make_router(
     vision_service: FakeVisionService | None = None,
     formula_service: FakeFormulaService | None = None,
     table_service: FakeTableService | None = None,
+    **limits,
 ) -> ElementRouter:
     return ElementRouter(
         text_chunker=text_chunker or FakeTextChunker(),
         vision_service=vision_service or FakeVisionService(),
         formula_service=formula_service or FakeFormulaService(),
         table_service=table_service or FakeTableService(),
+        **limits,
     )
 
 
@@ -334,31 +347,42 @@ class TestExponentialBackoff:
 
 
 class TestVisualCap:
-    def test_cap_enforced_at_30(self) -> None:
-        """After 30 vision calls, remaining visual elements get fallback."""
+    def test_default_cap_is_300(self) -> None:
+        # Raised from 30 on 2026-12-15 (CLAUDE_HISTORY.md); CDK sets VISION_CAP.
+        assert VISUAL_CAP == 300
+
+    def test_cap_limits_vision_calls(self) -> None:
+        """Beyond the cap, the remaining visual elements get the fallback."""
         vision = FakeVisionService()
-        router = _make_router(vision_service=vision)
-        # Create 35 image elements
+        router = _make_router(vision_service=vision, visual_cap=30)
         elements = [
             _make_element(ElementType.IMAGE, content=b"img", element_id=f"img-{i}")
             for i in range(35)
         ]
-        doc = _make_document_ir(elements)
-        result = router.enrich_document(doc)
+        result = router.enrich_document(_make_document_ir(elements))
         assert len(result) == 35
-        # First 30 enriched normally
-        assert vision.call_count == VISUAL_CAP
-        for r in result[:VISUAL_CAP]:
-            assert r.embedding_text.startswith("enriched-")
-        # Remaining 5 got fallback — image fallback keeps non-empty text (Issue #5)
-        for r in result[VISUAL_CAP:]:
-            assert r.embedding_text != ""
+        assert vision.call_count == 30
+        described = [r for r in result if r.embedding_text.startswith("enriched-")]
+        assert len(described) == 30
+        # Fallbacks keep non-empty text (Issue #5)
+        assert all(r.embedding_text != "" for r in result)
+
+    def test_capped_images_are_spread_across_the_document(self) -> None:
+        """Not the first N: every part of a long document keeps some coverage."""
+        router = _make_router(visual_cap=30)
+        elements = [
+            _make_element(ElementType.IMAGE, content=b"img", element_id=f"img-{i}")
+            for i in range(35)
+        ]
+        result = router.enrich_document(_make_document_ir(elements))
+        skipped = [i for i, r in enumerate(result) if not r.embedding_text.startswith("enriched-")]
+        assert skipped == [6, 13, 20, 27, 34]
 
     def test_raster_formula_counts_toward_cap(self) -> None:
         """Raster formula elements (bytes content) count toward the visual cap."""
         vision = FakeVisionService()
         formula = FakeFormulaService()
-        router = _make_router(vision_service=vision, formula_service=formula)
+        router = _make_router(vision_service=vision, formula_service=formula, visual_cap=30)
         elements: list[IRElement] = []
         # 29 images + 1 raster formula = cap reached
         for i in range(29):
@@ -375,7 +399,9 @@ class TestVisualCap:
         doc = _make_document_ir(elements)
         result = router.enrich_document(doc)
         assert len(result) == 31
+        assert vision.call_count + formula.call_count == 30
         # Last image hit the cap → fallback, which keeps non-empty text (Issue #5)
+        assert not result[-1].embedding_text.startswith("enriched-")
         assert result[-1].embedding_text != ""
 
     def test_text_formula_does_not_count_toward_cap(self) -> None:
@@ -396,7 +422,7 @@ class TestVisualCap:
         """TEXT elements never use vision, so they're unaffected by the cap."""
         chunker = FakeTextChunker()
         vision = FakeVisionService()
-        router = _make_router(text_chunker=chunker, vision_service=vision)
+        router = _make_router(text_chunker=chunker, vision_service=vision, visual_cap=30)
         # 30 images (fills cap) + 5 text elements
         elements = [
             _make_element(ElementType.IMAGE, content=b"img", element_id=f"img-{i}")
@@ -481,3 +507,65 @@ class TestHelpers:
     def test_is_raster_formula_with_non_formula(self) -> None:
         elem = _make_element(ElementType.IMAGE, content=b"img")
         assert _is_raster_formula(elem) is False
+
+
+# ---------------------------------------------------------------------------
+# Parallel vision within a time budget (CLAUDE_HISTORY.md, 2026-12-15)
+# ---------------------------------------------------------------------------
+
+
+class _BarrierVisionService(FakeVisionService):
+    """Succeeds only when `parties` vision calls are in flight together."""
+
+    def __init__(self, parties: int) -> None:
+        super().__init__()
+        self._barrier = threading.Barrier(parties, timeout=5)
+
+    def enrich(self, element: IRElement) -> EnrichedElement:
+        self._barrier.wait()  # BrokenBarrierError (=> fallback) if calls are sequential
+        return super().enrich(element)
+
+
+class TestParallelVision:
+    def test_vision_calls_run_in_parallel(self) -> None:
+        router = _make_router(vision_service=_BarrierVisionService(4), vision_concurrency=4)
+        elements = [
+            _make_element(ElementType.IMAGE, content=b"img", element_id=f"img-{i}")
+            for i in range(4)
+        ]
+        result = router.enrich_document(_make_document_ir(elements))
+        assert all(r.embedding_text.startswith("enriched-") for r in result)
+
+    def test_results_stay_in_document_order(self) -> None:
+        router = _make_router(vision_concurrency=6)
+        elements = []
+        for i in range(20):
+            elements.append(_make_element(ElementType.TEXT, content="t", element_id=f"txt-{i}"))
+            elements.append(_make_element(ElementType.IMAGE, content=b"img", element_id=f"img-{i}"))
+        result = router.enrich_document(_make_document_ir(elements))
+        assert [r.element_id for r in result] == [el.element_id for el in elements]
+        assert all(r.enrichment_version == ENRICHMENT_VERSION for r in result)
+
+    def test_no_vision_call_starts_after_the_time_budget(self) -> None:
+        vision = FakeVisionService()
+        router = _make_router(vision_service=vision, vision_time_budget_s=0)
+        elements = [
+            _make_element(ElementType.IMAGE, content=b"img", element_id=f"img-{i}")
+            for i in range(3)
+        ] + [_make_element(ElementType.TEXT, content="t", element_id="txt")]
+        result = router.enrich_document(_make_document_ir(elements))
+        assert vision.call_count == 0
+        # Images still get their (retrievable) fallback; text is unaffected.
+        assert all(r.embedding_text != "" for r in result[:3])
+        assert result[3].embedding_text == "enriched-txt"
+
+
+class TestSpread:
+    def test_everything_when_under_the_cap(self) -> None:
+        assert _spread([2, 5, 9], 5) == [2, 5, 9]
+
+    def test_evenly_spaced_when_over_the_cap(self) -> None:
+        assert _spread(list(range(10)), 5) == [0, 2, 4, 6, 8]
+
+    def test_zero_cap_means_no_vision(self) -> None:
+        assert _spread([1, 2, 3], 0) == []

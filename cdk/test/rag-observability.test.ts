@@ -7,7 +7,8 @@ import { createObservabilityTemplate, createTestStacks, FULL_ALARM_TIER } from '
  * Retrieval is Tier 1: the chatbot swallows retrieval failures and answers
  * without course material, so its errors are otherwise invisible. Other RAG
  * functions are Tier 2 (error-rate alarms only). RAG DLQs get the same
- * critical, emailing depth alarm as the messages DLQ.
+ * critical, emailing alarm as the messages DLQ: on depth, or on messages
+ * received for the enrichment DLQ, which a Lambda empties.
  */
 
 const template = createObservabilityTemplate(FULL_ALARM_TIER);
@@ -47,10 +48,8 @@ describe('RAG Lambda alarms', () => {
 });
 
 describe('RAG DLQ alarms', () => {
-  test.each([
-    'Test-MultimodalRagStack-enrichmentDlq',
-    'Test-MultimodalRagStack-rdsProjectionDlq',
-  ])('%s has a depth alarm that emails via the Critical topic', (queueName) => {
+  test('the record-projection DLQ has a depth alarm that emails via the Critical topic', () => {
+    const queueName = 'Test-MultimodalRagStack-rdsProjectionDlq';
     template.hasResourceProperties('AWS::CloudWatch::Alarm', {
       AlarmName: `AILA-dev-DLQ-Depth-${queueName}`,
       MetricName: 'ApproximateNumberOfMessagesVisible',
@@ -61,6 +60,24 @@ describe('RAG DLQ alarms', () => {
     expect(alarm(`AILA-dev-DLQ-Depth-${queueName}`)!.AlarmActions).toContainEqual({
       Ref: topicId('AILA-dev-Critical'),
     });
+  });
+
+  test('the enrichment DLQ, which a Lambda empties, alarms on messages received instead', () => {
+    // Its depth drops to 0 within seconds (the failure function marks the
+    // file 'failed'), so a depth alarm would never fire (CLAUDE_HISTORY.md, 2026-12-15).
+    const queueName = 'Test-MultimodalRagStack-enrichmentDlq';
+    template.hasResourceProperties('AWS::CloudWatch::Alarm', {
+      AlarmName: `AILA-dev-DLQ-Received-${queueName}`,
+      MetricName: 'NumberOfMessagesReceived',
+      Dimensions: [{ Name: 'QueueName', Value: queueName }],
+      Statistic: 'Sum',
+      Threshold: 0,
+      ComparisonOperator: 'GreaterThanThreshold',
+    });
+    expect(alarm(`AILA-dev-DLQ-Received-${queueName}`)!.AlarmActions).toContainEqual({
+      Ref: topicId('AILA-dev-Critical'),
+    });
+    expect(alarm(`AILA-dev-DLQ-Depth-${queueName}`)).toBeUndefined();
   });
 });
 

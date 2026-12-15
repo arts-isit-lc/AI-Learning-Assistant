@@ -325,6 +325,40 @@ describe("CourseWizard", () => {
     expect(screen.getByRole("button", { name: "Next" })).toBeDisabled()
   })
 
+  it("shows why a file failed under 'Processing failed'", async () => {
+    const reason = "This PDF has 1200 pages; the limit is 1000. Split it into smaller files and upload them separately."
+    trackedFilesResult = { f1: { fileId: "f1", status: "failed", processingError: reason } }
+    const user = userEvent.setup()
+    render(<CourseWizard />)
+    await user.type(screen.getByLabelText("Module name"), "Vectors")
+    await user.click(screen.getByRole("button", { name: "Next" })) // -> references
+    expect(screen.getByText("Processing failed")).toHaveClass("text-destructive")
+    expect(screen.getByText(reason)).toHaveClass("text-destructive")
+  })
+
+  it("shows no reason for a file that hasn't failed", async () => {
+    trackedFilesResult = { f1: { fileId: "f1", status: "complete", processingError: "stale reason" } }
+    const user = userEvent.setup()
+    render(<CourseWizard />)
+    await user.type(screen.getByLabelText("Module name"), "Vectors")
+    await user.click(screen.getByRole("button", { name: "Next" })) // -> references
+    expect(screen.queryByText("stale reason")).not.toBeInTheDocument()
+  })
+
+  it("shows 'Still processing…' (not 'Timed out') once polling passes its limit", async () => {
+    // The poller keeps polling a timed_out file, and a large document can finish
+    // after the limit, so it reads as in progress, never as a failure.
+    trackedFilesResult = { f1: { fileId: "f1", status: "timed_out" } }
+    const user = userEvent.setup()
+    render(<CourseWizard />)
+    await user.type(screen.getByLabelText("Module name"), "Vectors")
+    await user.click(screen.getByRole("button", { name: "Next" })) // -> references
+    const label = screen.getByText("Still processing…")
+    expect(label).toHaveClass("animate-blink", "text-info-strong")
+    expect(screen.queryByText(/Timed out/)).not.toBeInTheDocument()
+    expect(screen.getByRole("button", { name: "Next" })).toBeDisabled()
+  })
+
   it("lets you edit a key topic by clicking it", async () => {
     const user = userEvent.setup()
     render(<CourseWizard />)

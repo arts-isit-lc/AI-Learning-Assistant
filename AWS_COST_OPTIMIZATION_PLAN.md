@@ -316,7 +316,7 @@ These came out of the Stage A prep. They follow the same dev-first rollout (sect
 **Change:**
 1. **Re-subscribe with `aws sns subscribe`** and **click the confirmation email.**
    - Dev: done and **confirmed** on 19 Nov 2026.
-   - Prod: Stage B step 1.
+   - Prod: done and **confirmed** on 15 Dec 2026.
 2. **Re-check after any change that replaces the topic.** CloudFormation doesn't notice when a subscription disappears.
 
 This matters more after P1.3, when the critical tier is the only alarm level left.
@@ -358,7 +358,7 @@ Prod's 11 5xx errors in the last 30 days have no recorded cause. The 26 October 
 
 **Change (in code, not behind a sizing flag):** drop the unused `CreateLogGroup` from Lambda roles whose log group CDK creates. Grant the initializer's `CreateLogGroup` on the bare group ARN. Add `DescribeLogStreams` on the bare group ARN to the flow log role. A guardrail test in `cdk/test/iam-policies.test.ts` stops it from coming back.
 
-**Rollout:** dev deployed and verified on 26 November 2026. **Prod ships with the first Stage B deploy of VpcStack, MultimodalRagStack, ApiGatewayStack and DBFlowStack** (step 1), and is verified with E13. **If Stage B step 1 hasn't reached prod by early April 2027, deploy F4 to prod on its own:** check `cdk diff -c environment=prod` first, then deploy those 4 stacks with `--exclusively`.
+**Rollout:** dev deployed and verified on 26 November 2026. **Prod deployed and verified on 15 December 2026**, with the first Stage B deploy (step 1). E13 found 0 affected roles. The early-April 2027 fallback (deploy F4 on its own) is no longer needed.
 
 ---
 
@@ -856,6 +856,14 @@ Testing is **manual**, using the checklist in section 15. A tester runs the UI f
 | 2 | **P2.1 rebuild** in the winter break (announced freeze) | P2.1 checks; **full checklist run before unfreezing**; for a week, watch `ReadIOPS`, `ReadLatency`, `SwapUsage` and retrieval p90 (fallback: `t4g.medium` in place) |
 | 3 | P2.2 NAT instance (`t4g.micro`) | Full checklist run; guardrails |
 | 4 | P2.3, after the NAT instance has run cleanly for a week | Quick checklist run; no Bedrock or Secrets Manager errors |
+
+**Step 1 progress (15 December 2026):** the first deploy ran (`dev` at `ebe957d`, prod's flags unchanged). It shipped F3, F4, P1.1 deploy 1 (shared proxy; old proxies kept), the Security Hub fixes and the ingestion fix. E11, E12 and E13 pass (F2's prod email subscription is confirmed), and `cdk diff` shows 0 differences. Details are in `CLAUDE_HISTORY.md` (2026-12-15).
+
+Still to do in step 1:
+- the quick checklist after the deploy
+- P1.2, which needs its code change (`multiAz: isProduction` in `database-stack.ts`)
+- P1.1 deploy 2
+- P1.3
 
 Real student traffic is what proves performance in prod, so the first days of term after Stage B count as part of the verification: watch the guardrails.
 

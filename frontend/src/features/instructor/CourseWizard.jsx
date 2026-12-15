@@ -60,6 +60,7 @@ const IN_PROGRESS_STATUSES = new Set([
   "enriching",
   "processing",
   "not_found",
+  "timed_out", // still polled; the backend may yet finish
 ])
 
 /** Human-readable label for a per-file status. In-progress labels omit the
@@ -88,7 +89,8 @@ function statusLabel(status) {
     case "not_found":
       return "Waiting"
     case "timed_out":
-      return "Timed out"
+      // Not "check back later": leaving the wizard discards the draft's files.
+      return "Still processing"
     default:
       return status
   }
@@ -579,6 +581,12 @@ export function CourseWizard() {
                                     <Icon icon={MdDelete} size={24} />
                                   </Button>
                                 </div>
+                                {/* Why processing failed (from the pipeline), e.g. a page limit. */}
+                                {status === "failed" && tracked?.processingError && (
+                                  <p className="pl-11 text-xs leading-5 text-destructive">
+                                    {tracked.processingError}
+                                  </p>
+                                )}
                                 {showDescription && (
                                   <Accordion type="single" collapsible>
                                     <AccordionItem value="description" className="border-b-0">

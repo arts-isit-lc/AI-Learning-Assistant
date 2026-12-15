@@ -2421,7 +2421,9 @@ export class ApiGatewayStack extends cdk.Stack {
       { functionName: `${ragStack.node.id}-chatbotV2Function`, timeoutSeconds: 120, isContainer: true },
       // RAG pipeline (MultimodalRagStack). Retrieval is Tier 1: the chatbot swallows
       // its failures and answers without course material, so errors are otherwise silent.
-      { functionName: `${ragStack.node.id}-ragIngestionFunction`, timeoutSeconds: 300, isContainer: true },
+      // Read from the function so it can't go stale (it sets the 80%-of-timeout
+      // duration alarm, which exists only for Tier 1 functions; ingestion isn't one).
+      { functionName: `${ragStack.node.id}-ragIngestionFunction`, timeoutSeconds: ragStack.ragIngestionFunction.timeout!.toSeconds(), isContainer: true },
       { functionName: `${ragStack.node.id}-ragIngestionFailureFunction`, timeoutSeconds: 30, isContainer: true },
       { functionName: `${ragStack.node.id}-ragEnrichmentFunction`, timeoutSeconds: 900, isContainer: true },
       { functionName: `${ragStack.node.id}-ragRetrievalFunction`, timeoutSeconds: 60, isContainer: true },

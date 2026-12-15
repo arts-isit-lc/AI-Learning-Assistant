@@ -9,6 +9,7 @@ downscaled to the vision models' limits as they are extracted (image_fit).
 from __future__ import annotations
 
 import dataclasses
+import os
 import re
 from typing import TYPE_CHECKING
 
@@ -26,6 +27,11 @@ if TYPE_CHECKING:
 logger = Logger(service="multimodal-rag-ingestion")
 
 # Minimum image dimensions (pixels) — images below this are filtered out
+# Larger PDFs are rejected before extraction (set by CDK; 0 disables the check).
+# Capacity is bounded by enrichment's 900 s timeout, not ingestion's
+# (CLAUDE_HISTORY.md, 2026-12-15).
+MAX_PDF_PAGES: int = int(os.environ.get("MAX_PDF_PAGES", "1000"))
+
 _MIN_IMAGE_WIDTH = 100
 _MIN_IMAGE_HEIGHT = 100
 
@@ -60,8 +66,9 @@ class PdfAdapter(BaseAdapter):
 
         Raises:
             ExtractionFailureError: If the PDF cannot be opened at all.
+            PageLimitExceededError: If it has more than MAX_PDF_PAGES pages.
         """
-        from ..exceptions import ExtractionFailureError
+        from ..exceptions import ExtractionFailureError, PageLimitExceededError
 
         try:
             doc = fitz.open(stream=file_content, filetype="pdf")
@@ -74,6 +81,15 @@ class PdfAdapter(BaseAdapter):
                 file_key=file_metadata.file_key,
                 reason=f"Cannot open PDF: {exc}",
             ) from exc
+
+        page_count = len(doc)
+        if MAX_PDF_PAGES and page_count > MAX_PDF_PAGES:
+            doc.close()
+            raise PageLimitExceededError(
+                page_count=page_count,
+                max_pages=MAX_PDF_PAGES,
+                file_key=file_metadata.file_key,
+            )
 
         elements: list[RawElement] = []
 

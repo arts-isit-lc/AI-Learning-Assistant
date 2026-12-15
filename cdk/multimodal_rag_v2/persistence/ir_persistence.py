@@ -70,11 +70,27 @@ class IRPersistence:
 
         Binary content (images) is base64-encoded. ElementType is stored as
         its string value. Provenance is stored as a dict.
+
+        An IMAGE element with an ``image_s3_key`` is stored as a reference: the
+        image is already its own S3 object (ingestion uploads it), so the IR
+        keeps the key and no bytes (``content_in_s3``). Embedding every image
+        as base64 made an image-heavy IR hundreds of MB and held about five
+        copies of the images in memory while persisting
+        (CLAUDE_HISTORY.md, 2026-12-15). Such an element loads with empty
+        bytes; VisionService fetches the image from S3 when it describes it.
         """
         content: str
         content_is_binary: bool = False
+        content_in_s3 = (
+            element.element_type == ElementType.IMAGE
+            and bool(element.metadata.get("image_s3_key"))
+        )
 
-        if isinstance(element.content, bytes):
+        if content_in_s3:
+            # Empty base64: older readers decode it to b"" as well.
+            content = ""
+            content_is_binary = True
+        elif isinstance(element.content, bytes):
             content = base64.b64encode(element.content).decode("utf-8")
             content_is_binary = True
         else:
@@ -84,6 +100,7 @@ class IRPersistence:
             "element_id": element.element_id,
             "content": content,
             "content_is_binary": content_is_binary,
+            "content_in_s3": content_in_s3,
             "element_type": element.element_type.value,
             "provenance": asdict(element.provenance),
             "content_hash": element.content_hash,
@@ -105,7 +122,9 @@ class IRPersistence:
     def _deserialize_element(self, data: dict[str, Any]) -> IRElement:
         """Deserialize a single IRElement from a dict.
 
-        Base64-encoded binary content is decoded back to bytes.
+        Base64-encoded binary content is decoded back to bytes. An image stored
+        in S3 (``content_in_s3``) has empty content, so it loads as ``b""``
+        with its ``image_s3_key`` in the metadata.
         """
         content: bytes | str
         if data.get("content_is_binary", False):

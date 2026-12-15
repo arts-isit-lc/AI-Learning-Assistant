@@ -100,3 +100,45 @@ def test_swallows_db_errors(monkeypatch):
 
     # Best-effort: a connection failure must never propagate.
     ps.set_processing_status(_UUID, "ingesting")
+
+
+# ---------------------------------------------------------------------------
+# mark_failed: status plus an instructor-facing reason (CLAUDE_HISTORY.md, 2026-12-15)
+# ---------------------------------------------------------------------------
+
+
+def _module_files_updates(recorder):
+    return [(s, p) for s, p in recorder if "UPDATE" in s and "Module_Files" in s]
+
+
+def test_mark_failed_stores_the_reason_in_metadata(monkeypatch):
+    recorder: list[tuple] = []
+    _patch_db(monkeypatch, recorder, rowcount=1)
+
+    ps.mark_failed(_UUID, "This PDF has 1200 pages; the limit is 1000.")
+
+    [(sql, params)] = _module_files_updates(recorder)
+    assert "processing_status = %s" in sql
+    # Merged into the existing metadata, not replacing it.
+    assert "COALESCE(metadata, '{}'::jsonb)" in sql
+    assert "jsonb_build_object('processing_error', %s::text)" in sql
+    assert sql.rstrip().endswith("WHERE file_id = %s")
+    assert params == ("failed", "This PDF has 1200 pages; the limit is 1000.", _UUID)
+
+
+def test_mark_failed_unless_complete_leaves_finished_files_alone(monkeypatch):
+    recorder: list[tuple] = []
+    _patch_db(monkeypatch, recorder, rowcount=0)
+
+    ps.mark_failed(_UUID, "Analysis failed.", unless_complete=True)
+
+    [(sql, params)] = _module_files_updates(recorder)
+    assert "AND processing_status IS DISTINCT FROM 'complete'" in sql
+    assert params == ("failed", "Analysis failed.", _UUID)
+
+
+def test_mark_failed_swallows_db_errors(monkeypatch):
+    recorder: list[tuple] = []
+    _patch_db(monkeypatch, recorder, connect_raises=True)
+
+    ps.mark_failed(_UUID, "anything")  # must not raise

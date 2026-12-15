@@ -32,6 +32,12 @@ export interface ObservabilityStackProps extends cdk.StackProps {
   dlqArn: string;
   /** Additional dead-letter queues (e.g. the RAG pipeline's) that get a depth alarm. */
   extraDlqNames?: string[];
+  /**
+   * Those of extraDlqNames that a Lambda empties (the enrichment DLQ, whose
+   * messages mark files 'failed'). Their depth stays near 0, so they alarm on
+   * messages received instead (CLAUDE_HISTORY.md, 2026-12-15).
+   */
+  consumedDlqNames?: string[];
   appSyncApiId: string;
   containerLambdaNames: string[];
 }
@@ -638,23 +644,39 @@ export class ObservabilityStack extends cdk.Stack {
     // Critical: DLQ messages mean permanent processing failure — always emails.
     this.dlqAlarm.addAlarmAction(new cloudwatchActions.SnsAction(this.criticalTopic));
 
-    // --- Extra DLQ depth alarms (RAG pipeline): same semantics as the DLQ alarm above ---
+    // --- Extra DLQ alarms (RAG pipeline): same semantics as the DLQ alarm above ---
+    // A DLQ that a Lambda empties alarms on messages received: its depth would
+    // drop to 0 within seconds, before the 1-minute depth metric sees it.
+    const consumedDlqs = new Set(props.consumedDlqNames ?? []);
     const extraDlqAlarms = (props.extraDlqNames ?? []).map((queueName) => {
+      const consumed = consumedDlqs.has(queueName);
+      const safeName = queueName.replace(/[^a-zA-Z0-9]/g, "");
       const alarm = new cloudwatch.Metric({
         namespace: "AWS/SQS",
-        metricName: "ApproximateNumberOfMessagesVisible",
+        metricName: consumed ? "NumberOfMessagesReceived" : "ApproximateNumberOfMessagesVisible",
         dimensionsMap: { QueueName: queueName },
         statistic: "Sum",
         period: cdk.Duration.minutes(1),
-      }).createAlarm(this, `DlqDepthAlarm-${queueName.replace(/[^a-zA-Z0-9]/g, "")}`, {
-        alarmName: `AILA-${this.appEnvironment}-DLQ-Depth-${queueName}`,
-        alarmDescription: [
-          `Dead Letter Queue ${queueName} has messages (> 0): repeated processing failures.`,
-          `Investigation steps:`,
-          `  - Inspect DLQ messages for error patterns.`,
-          `  - Check the consumer Lambda's logs.`,
-          `  - Replay messages after the fix.`,
-        ].join("\n"),
+      }).createAlarm(this, consumed ? `DlqReceivedAlarm-${safeName}` : `DlqDepthAlarm-${safeName}`, {
+        alarmName: consumed
+          ? `AILA-${this.appEnvironment}-DLQ-Received-${queueName}`
+          : `AILA-${this.appEnvironment}-DLQ-Depth-${queueName}`,
+        alarmDescription: consumed
+          ? [
+              `Dead Letter Queue ${queueName} received a message: processing gave up on a file after repeated failures.`,
+              `The consumer Lambda marked the file 'failed' (the instructor sees why) and removed the message.`,
+              `Investigation steps:`,
+              `  - Find the file_id in the consumer Lambda's logs ("gave up on file").`,
+              `  - Check the producing Lambda's logs for that file.`,
+              `  - The instructor can upload the file again after the fix.`,
+            ].join("\n")
+          : [
+              `Dead Letter Queue ${queueName} has messages (> 0): repeated processing failures.`,
+              `Investigation steps:`,
+              `  - Inspect DLQ messages for error patterns.`,
+              `  - Check the consumer Lambda's logs.`,
+              `  - Replay messages after the fix.`,
+            ].join("\n"),
         threshold: 0,
         evaluationPeriods: 1,
         datapointsToAlarm: 1,

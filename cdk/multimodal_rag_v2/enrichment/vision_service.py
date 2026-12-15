@@ -8,9 +8,11 @@ from __future__ import annotations
 
 import base64
 import json
+import threading
 import time
 from typing import Any
 
+import boto3
 from aws_lambda_powertools import Logger
 
 from ..models.data_models import (
@@ -68,13 +70,44 @@ class VisionService:
     for dependency injection and testability.
     """
 
-    def __init__(self, bedrock_client: Any) -> None:
+    def __init__(self, bedrock_client: Any, s3_client: Any | None = None) -> None:
         """Initialize VisionService.
 
         Args:
             bedrock_client: A boto3 Bedrock Runtime client instance.
+            s3_client: boto3 S3 client for images the IR stores by reference.
+                Created on first use when not given.
         """
         self._client = bedrock_client
+        self._s3_client = s3_client
+        self._s3_lock = threading.Lock()
+
+    def _image_bytes(self, element: IRElement) -> bytes:
+        """The image to describe.
+
+        The IR stores an uploaded image by its ``image_s3_key`` with empty
+        content (CLAUDE_HISTORY.md, 2026-12-15), so it's downloaded here: only
+        images that get a vision call are ever fetched.
+        """
+        if isinstance(element.content, bytes) and element.content:
+            return element.content
+        if isinstance(element.content, str) and element.content:
+            return element.content.encode("utf-8")
+        image_s3_key = element.metadata.get("image_s3_key") or ""
+        bucket, _, key = image_s3_key.removeprefix("s3://").partition("/")
+        if not bucket or not key:
+            raise ValueError(
+                f"Image element {element.element_id} has no content and no image_s3_key"
+            )
+        return self._s3().get_object(Bucket=bucket, Key=key)["Body"].read()
+
+    def _s3(self) -> Any:
+        # Vision calls run in parallel and boto3.client() isn't thread-safe:
+        # create the client once, under a lock.
+        with self._s3_lock:
+            if self._s3_client is None:
+                self._s3_client = boto3.client("s3")
+            return self._s3_client
 
     def enrich(self, element: IRElement) -> EnrichedElement:
         """Analyze an IMAGE element using Claude 3 Haiku vision.
@@ -92,7 +125,7 @@ class VisionService:
         """
         enrich_start = time.time()
 
-        image_bytes = element.content if isinstance(element.content, bytes) else element.content.encode("utf-8")
+        image_bytes = self._image_bytes(element)
         image_base64 = base64.b64encode(image_bytes).decode("utf-8")
 
         # Determine the media type from the actual image bytes. Falls back to an

@@ -282,7 +282,8 @@ With `ir_version = "ir-v1"`, the concrete path segment is `ir_vir-v1/`. The obje
 
 **Serialization rules:**
 - Each element → `{ element_id, content, content_is_binary, element_type (string), provenance (dict), content_hash, metadata }`.
-- **Binary content (images)** is **base64-encoded** and flagged with `content_is_binary: true`; text/table/formula content is stored as-is.
+- **Binary content** is **base64-encoded** and flagged with `content_is_binary: true`; text/table/formula content is stored as-is.
+- **Images already uploaded to S3** (`metadata.image_s3_key`, set by the handler's image upload) are stored by reference: `content` is empty and `content_in_s3: true`. They load as empty bytes, and enrichment's `VisionService` downloads an image only when it describes it. An image whose upload failed stays base64-encoded. (Since December 2026; earlier IRs embed every image and still load.)
 - `element_type` is stored as its string value (`"text"`, `"image"`, …); `element_count` keys are stringified too.
 
 **Example `document_ir.json` (abridged):**
@@ -347,9 +348,12 @@ Persisting the IR decouples **parsing** from **enrichment**:
 | S3 key not `courses/{c}/{m}/{file}` | `ValueError` | **400** |
 | Extension unknown/missing | `UnsupportedFormatError` | **400** |
 | File > 200 MB | `FileSizeExceededError` | **400** |
+| PDF over `MAX_PDF_PAGES` (1,000), checked before extraction | `PageLimitExceededError` | **400** |
 | Adapter/IR build total failure | `ExtractionFailureError` | **500** |
 | Anything else | `Exception` | **500** (`Internal error: {type}`) |
 | Success | — | **200** (`file_id`, `ir_s3_path`, `element_count`) |
+
+Every failure the handler catches marks the file `failed` with a short, instructor-facing reason in `Module_Files.metadata.processing_error` (for example, "This PDF has 1200 pages; the limit is 1000. …"); the status API returns it for failed files and the upload wizard shows it. Crashes the handler can't catch (timeout, out of memory) reach `ragIngestionFailureFunction` through the async on-failure destination, with no retries, and get a reason too. The same function empties the enrichment dead-letter queue, so a file whose enrichment fails 3 times is marked `failed` instead of staying `enriching`.
 
 **Two layers of resilience:**
 - **Element-level** (inside adapters): a bad page/slide/shape/image/table is logged and skipped; the rest of the document still yields elements. (This is the core V2 improvement over V1, where one bad page killed the whole document.)
@@ -392,7 +396,7 @@ cdk/multimodal_rag_v2/
 │       └── image_adapter.py   # standalone image file → one IMAGE
 ├── models/data_models.py     # FileMetadata, Provenance, RawElement, IRElement, DocumentIR, ElementType, versions
 └── persistence/
-    ├── ir_persistence.py     # DocumentIR ⇄ S3 JSON (base64 binary, AES256, versioned path)
+    ├── ir_persistence.py     # DocumentIR ⇄ S3 JSON (uploaded images by S3 key, other binary base64, AES256, versioned path)
     └── exceptions.py         # IRNotFoundError
 ```
 

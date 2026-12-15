@@ -52,6 +52,7 @@ from ..models.data_models import (
 from .exceptions import (
     ExtractionFailureError,
     FileSizeExceededError,
+    PageLimitExceededError,
     UnsupportedFormatError,
 )
 from . import handler as handler_module
@@ -300,28 +301,43 @@ class TestHandler:
 
 class TestFailureStatus:
     """A failure the handler returns from is final (no Lambda retry), so the UI
-    must show 'failed' instead of polling 'ingesting' until it times out."""
+    must show 'failed', with a reason the instructor can act on, instead of
+    polling 'ingesting' until it times out."""
 
     @pytest.fixture
     def status(self, monkeypatch: pytest.MonkeyPatch) -> MagicMock:
         mock = MagicMock()
-        monkeypatch.setattr(handler_module, "set_processing_status", mock)
+        monkeypatch.setattr(handler_module, "set_processing_status", mock.set_processing_status)
+        monkeypatch.setattr(handler_module, "mark_failed", mock.mark_failed)
         mock_s3 = MagicMock()
         mock_s3.get_object.return_value = {"Body": MagicMock(read=MagicMock(return_value=b"bytes"))}
         monkeypatch.setattr(handler_module, "_s3_client", mock_s3)
         return mock
 
     @pytest.mark.parametrize(
-        "error",
+        ("error", "reason"),
         [
-            ExtractionFailureError(file_key="courses/c1/m1/f1.pdf", reason="parser crash"),
-            FileSizeExceededError(file_size_bytes=250 * 1024 * 1024, file_key="courses/c1/m1/f1.pdf"),
-            RuntimeError("unexpected"),
+            (
+                ExtractionFailureError(file_key="courses/c1/m1/f1.pdf", reason="parser crash"),
+                "The contents of this file couldn't be read. It may be damaged or password-protected.",
+            ),
+            (
+                FileSizeExceededError(file_size_bytes=250 * 1024 * 1024, file_key="courses/c1/m1/f1.pdf"),
+                "This file is 250 MB; the limit is 200 MB. Split it into smaller files and upload them separately.",
+            ),
+            (
+                PageLimitExceededError(page_count=1200, max_pages=1000, file_key="courses/c1/m1/f1.pdf"),
+                "This PDF has 1200 pages; the limit is 1000. Split it into smaller files and upload them separately.",
+            ),
+            (
+                RuntimeError("unexpected"),
+                "Something went wrong while reading this file. Try uploading it again.",
+            ),
         ],
-        ids=["extraction", "size", "unexpected"],
+        ids=["extraction", "size", "pages", "unexpected"],
     )
-    def test_caught_failure_marks_file_failed(
-        self, status: MagicMock, monkeypatch: pytest.MonkeyPatch, error: Exception
+    def test_caught_failure_marks_file_failed_with_a_reason(
+        self, status: MagicMock, monkeypatch: pytest.MonkeyPatch, error: Exception, reason: str
     ) -> None:
         registry = MagicMock()
         registry.process_file.side_effect = error
@@ -329,14 +345,67 @@ class TestFailureStatus:
 
         handler(_make_s3_event(key="courses/c1/m1/f1.pdf"), _mock_lambda_context())
 
-        assert [c.args for c in status.call_args_list] == [("f1", "ingesting"), ("f1", "failed")]
+        status.set_processing_status.assert_called_once_with("f1", "ingesting")
+        status.mark_failed.assert_called_once_with("f1", reason)
 
     def test_unsupported_format_marks_file_failed(self, status: MagicMock) -> None:
         handler(_make_s3_event(key="courses/c1/m1/f1.xyz"), _mock_lambda_context())
 
-        assert status.call_args_list[-1].args == ("f1", "failed")
+        status.mark_failed.assert_called_once_with("f1", "This file type isn't supported.")
 
     def test_invalid_key_writes_no_status(self, status: MagicMock) -> None:
         handler(_make_s3_event(key="uploads/f1.pdf"), _mock_lambda_context())
 
-        status.assert_not_called()
+        status.set_processing_status.assert_not_called()
+        status.mark_failed.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Uploaded images leave the IR (CLAUDE_HISTORY.md, 2026-12-15)
+# ---------------------------------------------------------------------------
+
+
+class TestImageUploadReleasesBytes:
+    def _image(self) -> IRElement:
+        from ..models.data_models import ElementType, Provenance
+
+        return IRElement(
+            element_id="img-1",
+            content=b"\x89PNG" + b"\x00" * 100,
+            element_type=ElementType.IMAGE,
+            provenance=Provenance(page_num=1, position_index=0),
+            content_hash="h",
+        )
+
+    def _document(self, element: IRElement) -> DocumentIR:
+        return DocumentIR(
+            file_metadata=FileMetadata(
+                course_id="c", module_id="m", file_id="f",
+                file_key="courses/c/m/f.pdf", file_size=0, extension="pdf",
+            ),
+            elements=[element],
+        )
+
+    def test_uploaded_image_keeps_only_its_key(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        s3 = MagicMock()
+        monkeypatch.setattr(handler_module, "_s3_client", s3)
+        image = self._image()
+        original = image.content
+
+        handler_module._upload_images_to_s3(self._document(image), "c", "m")
+
+        assert s3.put_object.call_args.kwargs["Body"] == original
+        assert image.content == b""
+        assert image.metadata["image_s3_key"].endswith("images/c/m/img-1.png")
+
+    def test_failed_upload_keeps_the_bytes(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        s3 = MagicMock()
+        s3.put_object.side_effect = RuntimeError("S3 unavailable")
+        monkeypatch.setattr(handler_module, "_s3_client", s3)
+        image = self._image()
+        original = image.content
+
+        handler_module._upload_images_to_s3(self._document(image), "c", "m")
+
+        assert image.content == original
+        assert "image_s3_key" not in image.metadata

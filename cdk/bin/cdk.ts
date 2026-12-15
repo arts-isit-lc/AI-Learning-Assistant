@@ -40,6 +40,7 @@ const observabilityStack = new ObservabilityStack(app, `${StackPrefix}-Observabi
     `${multimodalRagStack.node.id}-enrichmentDlq`,
     `${multimodalRagStack.node.id}-rdsProjectionDlq`,
   ],
+  consumedDlqNames: [`${multimodalRagStack.node.id}-enrichmentDlq`],
   appSyncApiId: apiStack.appSyncApiId,
   containerLambdaNames: apiStack.lambdaFunctionInfos
     .filter((fn) => fn.isContainer)

@@ -70,7 +70,7 @@ export function createObservabilityTemplate(sizing?: Partial<EnvironmentSizing>)
       { functionName: 'Test-ApiGatewayStack-SQSTriggerDockerFunc', timeoutSeconds: 300, isContainer: true },
       { functionName: 'Test-ApiGatewayStack-GetChatLogsFunction', timeoutSeconds: 60, isContainer: false },
       { functionName: 'Test-MultimodalRagStack-chatbotV2Function', timeoutSeconds: 120, isContainer: true },
-      { functionName: 'Test-MultimodalRagStack-ragIngestionFunction', timeoutSeconds: 300, isContainer: true },
+      { functionName: 'Test-MultimodalRagStack-ragIngestionFunction', timeoutSeconds: 900, isContainer: true },
       { functionName: 'Test-MultimodalRagStack-ragRetrievalFunction', timeoutSeconds: 60, isContainer: true },
     ],
     rdsInstanceId: 'test-rds-instance',
@@ -81,6 +81,7 @@ export function createObservabilityTemplate(sizing?: Partial<EnvironmentSizing>)
     dlqName: 'test-messages-dlq.fifo',
     dlqArn: 'arn:aws:sqs:ca-central-1:123456789012:test-messages-dlq.fifo',
     extraDlqNames: ['Test-MultimodalRagStack-enrichmentDlq', 'Test-MultimodalRagStack-rdsProjectionDlq'],
+    consumedDlqNames: ['Test-MultimodalRagStack-enrichmentDlq'],
     appSyncApiId: 'test-appsync-api-id',
     containerLambdaNames: [
       'Test-ApiGatewayStack-SQSTriggerDockerFunc',

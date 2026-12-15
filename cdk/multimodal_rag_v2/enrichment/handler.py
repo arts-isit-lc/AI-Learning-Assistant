@@ -10,6 +10,7 @@ Environment variables:
 - ENRICHMENT_CACHE_TABLE: DynamoDB table for enrichment cache
 - DB_SECRET_ARN: Secrets Manager ARN for database credentials
 - DB_PROXY_ENDPOINT: RDS Proxy endpoint for pgvector
+- EMBED_CONCURRENCY: parallel embedding calls per invocation (default 4)
 
 Requirements: 3.1, 4.1, 5.1, 6.1
 """
@@ -20,6 +21,7 @@ import hashlib
 import json
 import os
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from typing import Any
 
@@ -428,6 +430,11 @@ _EMBED_BACKOFF_INITIAL = float(os.environ.get("EMBED_BACKOFF_INITIAL_SECONDS", "
 # succeed. Protects an existing index from being DELETE+committed away under a
 # throttling burst. Set to 0 to disable (not recommended).
 _MIN_EMBED_SUCCESS_RATE = float(os.environ.get("MIN_EMBED_SUCCESS_RATE", "0.5"))
+# Parallel embedding calls. One at a time, a 939-page PDF (~12,300 units at
+# 80-115 ms each) needed 16-24 min, past the 900 s timeout. The account's Titan
+# v2 quota (300k tokens/min) is shared with chat retrieval, so keep this well
+# below it; CDK sets the value (CLAUDE_HISTORY.md, 2026-12-15).
+_EMBED_CONCURRENCY = max(1, int(os.environ.get("EMBED_CONCURRENCY", "4")))
 
 
 def _embed_with_backoff(text: str, content_hash: str) -> list[float] | None:
@@ -463,6 +470,10 @@ def _generate_embeddings(retrieval_units: list[RetrievalUnit]) -> None:
     backoff and RAISE if too few embeddings succeed, so the SQS message is
     retried and the existing index is left intact (the DELETE never runs).
 
+    Units are embedded by up to _EMBED_CONCURRENCY threads. Each task touches
+    only its own unit, the Bedrock client is thread-safe, and EmbeddingCache
+    gives each thread its own DynamoDB table.
+
     Args:
         retrieval_units: List of RetrievalUnits to embed.
     """
@@ -473,16 +484,20 @@ def _generate_embeddings(retrieval_units: list[RetrievalUnit]) -> None:
         logger.info("No embeddable retrieval units (all empty embedding_text)")
         return
 
-    succeeded = 0
-    for unit in embeddable:
+    def _embed_unit(unit: RetrievalUnit) -> bool:
         content_hash = hashlib.sha256(unit.embedding_text.encode("utf-8")).hexdigest()
         embedding = _embed_with_backoff(unit.embedding_text, content_hash)
         if embedding is None:
-            continue
+            return False
         # Attach embedding to unit metadata for downstream storage
         unit.metadata["embedding"] = embedding
         unit.metadata["embedding_version"] = EMBEDDING_VERSION
-        succeeded += 1
+        return True
+
+    workers = min(_EMBED_CONCURRENCY, len(embeddable))
+    embed_start = time.time()
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        succeeded = sum(pool.map(_embed_unit, embeddable))
 
     success_rate = succeeded / len(embeddable)
     logger.info(
@@ -491,6 +506,8 @@ def _generate_embeddings(retrieval_units: list[RetrievalUnit]) -> None:
             "embeddable_units": len(embeddable),
             "succeeded": succeeded,
             "success_rate": round(success_rate, 3),
+            "workers": workers,
+            "embedding_latency_ms": round((time.time() - embed_start) * 1000, 2),
         },
     )
 

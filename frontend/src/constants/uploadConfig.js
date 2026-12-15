@@ -8,8 +8,12 @@
 /** Polling interval for checking file processing status (milliseconds) */
 export const POLLING_INTERVAL_MS = 5000;
 
-/** Maximum time to poll before showing a timeout warning (seconds) */
-export const POLLING_TIMEOUT_SECONDS = 300;
+/** Time after which a file still processing is shown as "Still processing"
+ *  ('timed_out') instead of its pipeline stage (seconds). Polling continues, and
+ *  the label switches to Complete or Processing failed when the backend
+ *  finishes. Large documents can take 15+ minutes; 300 s labelled them
+ *  "Timed out" while they were still running (CLAUDE_HISTORY.md, 2026-12-15). */
+export const POLLING_TIMEOUT_SECONDS = 1800;
 
 /** XHR upload timeout matching presigned URL expiry (milliseconds) */
 export const XHR_UPLOAD_TIMEOUT_MS = 300000;

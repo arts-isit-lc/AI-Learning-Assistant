@@ -160,6 +160,9 @@ export class MultimodalRagStack extends cdk.Stack {
     // ─── SQS: Enrichment Queue (decouples ingestion → enrichment) ─────────────
     this.enrichmentDlq = new sqs.Queue(this, `${id}-enrichmentDlq`, {
       queueName: `${id}-enrichmentDlq`,
+      // ragIngestionFailureFunction consumes it (30 s timeout); AWS recommends
+      // a visibility timeout of 6x the consumer's.
+      visibilityTimeout: Duration.seconds(180),
       removalPolicy: cdk.RemovalPolicy.DESTROY,
     });
 
@@ -432,7 +435,10 @@ export class MultimodalRagStack extends cdk.Stack {
         // now downscaled during extraction too (CLAUDE_HISTORY.md, 2026-11-24).
         // Lambda CPU scales with memory, so runs are also faster.
         memorySize: 2048,
-        timeout: Duration.seconds(300),
+        // Lambda's maximum. Extraction time grows with page count: a 939-page
+        // PDF took 285 s of the old 300 s limit just to extract
+        // (CLAUDE_HISTORY.md, 2026-12-15). Billing follows actual duration.
+        timeout: Duration.seconds(900),
         tracing: lambda.Tracing.ACTIVE,
         logGroup: makeLogGroup(`${id}-ragIngestionFunction`),
         vpc: vpc.vpc,
@@ -445,6 +451,10 @@ export class MultimodalRagStack extends cdk.Stack {
           DB_SECRET_ARN: db.secretPathUser.secretArn,
           DB_PROXY_ENDPOINT: db.rdsProxyEndpoint,
           REGION: this.region,
+          // Larger PDFs fail at once with a reason, before extraction. The
+          // ceiling is enrichment (about 1,000-1,400 pages fit its 900 s), not
+          // ingestion (CLAUDE_HISTORY.md, 2026-12-15).
+          MAX_PDF_PAGES: "1000",
         },
       }
     );
@@ -473,6 +483,20 @@ export class MultimodalRagStack extends cdk.Stack {
           DB_SECRET_ARN: db.secretPathUser.secretArn,
           DB_PROXY_ENDPOINT: db.rdsProxyEndpoint,
           REGION: this.region,
+          // Parallel Titan v2 embedding calls per invocation. Each worker
+          // makes ~10 calls/s at ~60 tokens each (prod, Oct-Dec 2026), so 4
+          // use about half of the account's 300k tokens/min quota. The rest
+          // is left for chat retrieval, which embeds every student question
+          // and silently drops course material when throttled.
+          EMBED_CONCURRENCY: "4",
+          // Vision descriptions per document (was 30): up to 300 images and
+          // raster formulas, spread across the document, 6 at a time. None
+          // starts after 300 s, keeping enrichment inside its 900 s timeout.
+          // ~$0.0035 per image with Haiku 4.5 (estimate); quota is 10,000
+          // requests/min, shared with chat (CLAUDE_HISTORY.md, 2026-12-15).
+          VISION_CAP: "300",
+          VISION_CONCURRENCY: "6",
+          VISION_TIME_BUDGET_SECONDS: "300",
         },
       }
     );
@@ -537,12 +561,17 @@ export class MultimodalRagStack extends cdk.Stack {
       })
     );
 
-    // ─── Ingestion failures → processing_status 'failed' ──────────────────────
-    // S3 invokes ingestion asynchronously. When every attempt fails (1 + 2
-    // retries) with an error the handler can't catch (out of memory, timeout),
-    // Lambda sends the event to this function, which marks the file 'failed' so
-    // the instructor UI says "Processing failed" instead of timing out on
-    // 'ingesting' (CLAUDE_HISTORY.md, 2026-11-24). Same image, own handler.
+    // ─── Pipeline failures → processing_status 'failed' ───────────────────────
+    // Marks a file 'failed', with a reason the wizard shows, when the pipeline
+    // gives up on it. Same image, own handler. Two triggers:
+    // - Ingestion: S3 invokes ingestion asynchronously. A crash the handler
+    //   can't catch (out of memory, timeout) sends the event here (no retries)
+    //   instead of leaving the file at 'ingesting' (CLAUDE_HISTORY.md, 2026-11-24).
+    // - Enrichment: its dead-letter queue (3 failed attempts), which otherwise
+    //   left the file at 'enriching' forever (CLAUDE_HISTORY.md, 2026-12-15).
+    //   The DLQ's alarm counts messages received, since this empties it.
+    // The name predates the enrichment trigger; renaming would replace the
+    // function and its alarms.
     const ragIngestionFailureFunctionName = `${id}-ragIngestionFailureFunction`;
     const ragIngestionFailureRole = new iam.Role(this, `${id}-ragIngestionFailureRole`, {
       roleName: `${id}-ragIngestionFailureRole`,
@@ -611,10 +640,23 @@ export class MultimodalRagStack extends cdk.Stack {
       }
     );
 
+    // No retries. The handler catches its own errors and marks the file
+    // 'failed', so only crashes it can't catch (timeout, out of memory) reach
+    // Lambda's retry. Those repeat for the same file, and retrying them only
+    // delayed the 'failed' status by two more full attempts (CLAUDE_HISTORY.md,
+    // 2026-12-15). Throttles and Lambda service errors are still retried by
+    // the async queue; this setting covers function errors only.
     this.ragIngestionFunction.configureAsyncInvoke({
-      retryAttempts: 2, // Lambda's default, stated explicitly: covers transient failures
+      retryAttempts: 0,
       onFailure: new lambdaDestinations.LambdaDestination(this.ragIngestionFailureFunction),
     });
+
+    this.ragIngestionFailureFunction.addEventSource(
+      new lambdaEventSources.SqsEventSource(this.enrichmentDlq, {
+        batchSize: 10,
+        reportBatchItemFailures: true,
+      })
+    );
 
     // ─── SQS Event Source → Enrichment Lambda ─────────────────────────────────
     this.ragEnrichmentFunction.addEventSource(

@@ -31,7 +31,7 @@ from aws_lambda_powertools import Logger
 
 from ..models.data_models import FileMetadata
 from ..persistence.ir_persistence import IRPersistence
-from ..persistence.processing_status import set_processing_status
+from ..persistence.processing_status import mark_failed, set_processing_status
 from .adapter_registry import AdapterRegistry
 from .adapters.csv_adapter import CsvAdapter
 from .adapters.docx_adapter import DocxAdapter
@@ -44,6 +44,7 @@ from .adapters.pptx_adapter import PptxAdapter
 from .exceptions import (
     ExtractionFailureError,
     FileSizeExceededError,
+    PageLimitExceededError,
     UnsupportedFormatError,
 )
 from .ir_builder import IRBuilder
@@ -113,6 +114,12 @@ def _upload_images_to_s3(document_ir, course_id: str, module_id: str) -> None:
                 ContentType="image/png",
             )
             element.metadata["image_s3_key"] = f"s3://{IR_BUCKET_NAME}/{s3_key}"
+            # The S3 object is now the image's only copy: the IR stores this key
+            # instead of base64 bytes, and enrichment fetches the image only if
+            # it describes it. Releasing the bytes here keeps an image-heavy
+            # document from holding every image until the IR is persisted
+            # (CLAUDE_HISTORY.md, 2026-12-15).
+            element.content = b""
             image_count += 1
         except Exception:
             logger.warning(
@@ -341,34 +348,51 @@ def _process_record(record: dict[str, Any]) -> dict[str, Any]:
     # these branches; failure_handler.py marks those files after the retries.)
     except UnsupportedFormatError as exc:
         logger.warning("Unsupported file format", extra={"error": str(exc)})
-        _mark_failed(file_id)
+        _mark_failed(file_id, "This file type isn't supported.")
         return {"statusCode": 400, "error": str(exc)}
 
     except FileSizeExceededError as exc:
         logger.warning("File size exceeded", extra={"error": str(exc)})
-        _mark_failed(file_id)
+        size_mb = exc.file_size_bytes / (1024 * 1024)
+        _mark_failed(
+            file_id,
+            f"This file is {size_mb:.0f} MB; the limit is {FileSizeExceededError.MAX_SIZE_MB} MB. "
+            "Split it into smaller files and upload them separately.",
+        )
+        return {"statusCode": 400, "error": str(exc)}
+
+    except PageLimitExceededError as exc:
+        logger.warning("PDF page limit exceeded", extra={"error": str(exc)})
+        _mark_failed(
+            file_id,
+            f"This PDF has {exc.page_count} pages; the limit is {exc.max_pages}. "
+            "Split it into smaller files and upload them separately.",
+        )
         return {"statusCode": 400, "error": str(exc)}
 
     except ExtractionFailureError as exc:
         logger.exception("Extraction failure")
-        _mark_failed(file_id)
+        _mark_failed(
+            file_id,
+            "The contents of this file couldn't be read. It may be damaged or password-protected.",
+        )
         return {"statusCode": 500, "error": str(exc)}
 
     except ValueError as exc:
         logger.warning("Invalid S3 key format", extra={"error": str(exc)})
-        _mark_failed(file_id)
+        _mark_failed(file_id, "This file couldn't be matched to its module. Try uploading it again.")
         return {"statusCode": 400, "error": str(exc)}
 
     except Exception as exc:
         logger.exception("Unexpected error during ingestion")
-        _mark_failed(file_id)
+        _mark_failed(file_id, "Something went wrong while reading this file. Try uploading it again.")
         return {"statusCode": 500, "error": f"Internal error: {type(exc).__name__}"}
 
 
-def _mark_failed(file_id: str | None) -> None:
-    """Show the file as failed in the UI (best-effort; no-op without a file_id)."""
+def _mark_failed(file_id: str | None, reason: str) -> None:
+    """Show the file as failed, with why, in the UI (best-effort; no-op without a file_id)."""
     if file_id:
-        set_processing_status(file_id, "failed")
+        mark_failed(file_id, reason)
 
 
 def _download_file(bucket: str, key: str) -> bytes:

@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import threading
 from decimal import Decimal
 from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
 
+from . import embedding_cache as embedding_cache_module
 from .embedding_cache import EmbeddingCache
 
 
@@ -276,3 +278,61 @@ class TestConstructor:
         mock_resource = MagicMock()
         cache = EmbeddingCache(table_name="custom-table", dynamodb_resource=mock_resource)
         mock_resource.Table.assert_called_once_with("custom-table")
+
+
+# ---------------------------------------------------------------------------
+# Thread safety (enrichment embeds from a thread pool)
+# ---------------------------------------------------------------------------
+
+
+class TestThreadSafety:
+    def test_each_thread_uses_its_own_table(self) -> None:
+        """A boto3 resource isn't thread-safe: each worker builds its own."""
+        main_resource = MagicMock(name="main-resource")
+        sessions: list[MagicMock] = []
+        sessions_lock = threading.Lock()
+
+        def new_session() -> MagicMock:
+            session = MagicMock(name="session")
+            with sessions_lock:
+                sessions.append(session)
+            return session
+
+        with patch.object(embedding_cache_module.boto3, "resource", return_value=main_resource), \
+                patch.object(embedding_cache_module.boto3.session, "Session", side_effect=new_session):
+            cache = EmbeddingCache(table_name="t")
+            cache.get("h-main", "v1")
+
+            def worker(key: str) -> None:
+                cache.get(key, "v1")
+                cache.put(key, [0.5], "v1")  # reuses the thread's table
+
+            threads = [threading.Thread(target=worker, args=(f"h-{i}",)) for i in range(2)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+
+        # The constructing thread keeps the table built in __init__ ...
+        main_table = main_resource.Table.return_value
+        main_table.get_item.assert_called_once_with(
+            Key={"content_hash": "h-main", "embedding_version": "v1"}
+        )
+        main_table.put_item.assert_not_called()
+        # ... and each worker built one session and one table, used for both calls.
+        assert len(sessions) == 2
+        for session in sessions:
+            session.resource.assert_called_once_with("dynamodb")
+            worker_table = session.resource.return_value.Table.return_value
+            assert worker_table.get_item.call_count == 1
+            assert worker_table.put_item.call_count == 1
+
+    def test_injected_resource_is_shared_by_all_threads(
+        self, cache: EmbeddingCache, fake_table: FakeDynamoDBTable
+    ) -> None:
+        """Tests inject a fake resource; every thread must use it."""
+        t = threading.Thread(target=cache.put, args=("h-thread", [1.0], "v1"))
+        t.start()
+        t.join()
+
+        assert cache.get("h-thread", "v1") == [1.0]

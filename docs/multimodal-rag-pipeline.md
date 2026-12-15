@@ -157,7 +157,7 @@ Each element type receives specialized enrichment:
 
 | Optimization | Mechanism |
 |-------------|-----------|
-| Vision cap (30/doc) | Limits expensive Haiku vision calls per document |
+| Vision cap (300/doc) | Limits Haiku vision calls per document (`VISION_CAP`): chosen evenly across the document, 6 in parallel (`VISION_CONCURRENCY`), none started after 300 s (`VISION_TIME_BUDGET_SECONDS`) |
 | Enrichment cache | Same content across courses/semesters reuses cached descriptions |
 | Embedding cache | Same text = same vector, no redundant Bedrock calls |
 | Version tracking | Model upgrades only re-embed changed content |
@@ -359,7 +359,7 @@ Response: {
 
 | Function | Runtime | Memory | Timeout | Trigger |
 |----------|---------|--------|---------|---------|
-| `ragIngestionFunction` | Python 3.12 (Docker) | 1024 MB | 300s | S3 event (courses/ prefix) |
+| `ragIngestionFunction` | Python 3.12 (Docker) | 2048 MB | 900s | S3 event (courses/ prefix); no retries, crashes go to `ragIngestionFailureFunction` |
 | `ragEnrichmentFunction` | Python 3.12 (Docker) | 2048 MB | 900s | SQS (enrichment queue) |
 | `ragRetrievalFunction` | Python 3.12 (Docker) | 1024 MB | 60s | Lambda invoke (sync) |
 

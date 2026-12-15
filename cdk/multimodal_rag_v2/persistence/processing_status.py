@@ -34,13 +34,53 @@ def set_processing_status(file_id: str, status: str) -> None:
         status: New ``processing_status`` value (e.g. ``"ingesting"``,
             ``"enriching"``).
     """
+    _update(
+        'UPDATE "Module_Files" SET processing_status = %s WHERE file_id = %s',
+        (status, file_id),
+        {"file_id": file_id, "status": status},
+    )
+
+
+def mark_failed(file_id: str, reason: str, *, unless_complete: bool = False) -> None:
+    """Mark a file 'failed' and record why, for the instructor (best-effort).
+
+    The reason is stored in ``Module_Files.metadata.processing_error`` (other
+    metadata keys are kept). The status API returns it for failed files, and
+    the upload wizard shows it under "Processing failed".
+
+    Args:
+        file_id: Canonical ``Module_Files.file_id`` UUID.
+        reason: One or two plain sentences the instructor can act on. Never a
+            stack trace or an S3 key.
+        unless_complete: Leave a 'complete' file alone. Enrichment can crash
+            after writing 'complete' (a timeout right after the final write),
+            and its dead-letter message must not turn a finished file into a
+            failed one.
+    """
+    sql = (
+        'UPDATE "Module_Files" SET processing_status = %s, '
+        "metadata = COALESCE(metadata, '{}'::jsonb) "
+        "|| jsonb_build_object('processing_error', %s::text) "
+        "WHERE file_id = %s"
+    )
+    if unless_complete:
+        sql += " AND processing_status IS DISTINCT FROM 'complete'"
+    _update(
+        sql,
+        ("failed", reason, file_id),
+        {"file_id": file_id, "status": "failed", "reason": reason, "unless_complete": unless_complete},
+    )
+
+
+def _update(sql: str, params: tuple, log_extra: dict) -> None:
+    """Run one ``Module_Files`` UPDATE through the RDS Proxy (best-effort)."""
     db_proxy_endpoint = os.environ.get("DB_PROXY_ENDPOINT", "")
     db_secret_arn = os.environ.get("DB_SECRET_ARN", "")
 
     if not db_proxy_endpoint or not db_secret_arn:
         logger.warning(
             "Cannot update processing_status: DB not configured",
-            extra={"file_id": file_id, "status": status},
+            extra=log_extra,
         )
         return
 
@@ -60,10 +100,7 @@ def set_processing_status(file_id: str, status: str) -> None:
             sslmode="require",
         )
         cur = conn.cursor()
-        cur.execute(
-            'UPDATE "Module_Files" SET processing_status = %s WHERE file_id = %s',
-            (status, file_id),
-        )
+        cur.execute(sql, params)
         conn.commit()
         updated = cur.rowcount
         cur.close()
@@ -71,17 +108,18 @@ def set_processing_status(file_id: str, status: str) -> None:
         if updated:
             logger.info(
                 "processing_status updated",
-                extra={"file_id": file_id, "status": status, "rows_updated": updated},
+                extra={**log_extra, "rows_updated": updated},
             )
         else:
-            # A zero-row update means file_id matched no Module_Files row — surfaced
+            # A zero-row update means file_id matched no Module_Files row (or,
+            # with unless_complete, the file had already completed) — surfaced
             # as a warning so a stuck stage isn't silently lost.
             logger.warning(
                 "processing_status update matched no rows",
-                extra={"file_id": file_id, "status": status},
+                extra=log_extra,
             )
     except Exception:
         logger.exception(
             "Failed to update processing_status (best-effort)",
-            extra={"file_id": file_id, "status": status},
+            extra=log_extra,
         )

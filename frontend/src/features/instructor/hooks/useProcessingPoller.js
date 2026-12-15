@@ -53,6 +53,8 @@ function pollerReducer(state, action) {
             status: newStatus,
             chunkCount: fromServer.chunk_count,
             lastProcessedAt: fromServer.last_processed_at,
+            // Why a failed file failed (null otherwise), shown by the wizard.
+            processingError: fromServer.processing_error ?? null,
           }
         } else {
           const elapsedMs = now - tracked.pollingStartedAt

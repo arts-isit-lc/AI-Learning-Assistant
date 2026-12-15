@@ -376,3 +376,142 @@ The dev deploy of P2.2 failed on the two private subnets' `DefaultRoute` updates
 - Guardrail test in `cdk/test/iam-policies.test.ts`: each log-group action granted on a log-stream ARN must also be granted on a group ARN or `*` in the same policy. Covers the API Gateway, Database, DBFlow, RAG and VPC stacks.
 
 **Status:** `cdk diff` in dev showed only these 17 IAM changes (4 stacks). **Deployed to dev 2026-11-26** (VpcStack, MultimodalRagStack, ApiGatewayStack, DBFlowStack, `--exclusively`). Afterwards: all 4 stacks `UPDATE_COMPLETE`; `cdk diff` shows 0 differences across 7 stacks; the live scan (per role) finds 0 affected; the VPC flow log reports `DeliverLogsStatus: SUCCESS`, and new flow-log events arrived after the update. The DBFlow initializer trigger didn't re-run. Not yet deployed to prod (a separate account). Prod is tracked as **F4** in `AWS_COST_OPTIMIZATION_PLAN.md`: it ships with Stage B step 1 and is verified with E13. The scan is `scripts/check_cloudwatch_logs_iam.py` (read-only, AWS CLI only).
+
+## 2026-12-15 — Finding: first Stage B deploy to prod (`dev` at `ebe957d`)
+
+`main` was fast-forwarded to `dev` (`ebe957d`) and deployed with `npm run deploy:prod`. Prod's sizing flags were unchanged, so this shipped everything not behind a flag:
+- the ingestion fix (2026-11-25): image fitting, 2048 MB, `ragIngestionFailureFunction` as the on-failure destination
+- F1 (prod gains only `Retain` on its `main` branch), F3 and F4
+- the Security Hub fixes (2026-11-20)
+- **P1.1 deploy 1.** The shared proxy isn't behind a flag, so every prod database client now uses it. The 3 old proxies and their exports stay while `legacyProxies` is `true`.
+
+Prod is still Multi-AZ: P1.2 isn't in code yet (`multiAz: isProduction` in `database-stack.ts`).
+
+**Before the deploy:**
+- No stack lost an export that another stack imports, so no `--exclusively` step was needed (unlike 2026-10-27).
+- Neither log group the release creates by name (`API-Gateway-Execution-Logs_<apiId>/prod`, `/aws/appsync/apis/<apiId>`) existed beforehand.
+- E13 baseline: 16 affected statements, all OCELIA's (14 Lambda roles, the DBFlow initializer, the VPC flow log role). Dev had 17. All 16 are what the 27 Oct code produces.
+- `cdk diff`: the only destroy was the unauthenticated role. The DB instance changed only `EnableCloudwatchLogsExports`, the legacy proxies were untouched, and the DB initializer's trigger didn't change, so it didn't re-run.
+
+**Verified after the deploy:**
+- `cdk diff` shows 0 differences across 7 stacks.
+- The shared proxy's target is `AVAILABLE`.
+- The stage has one `*/*` setting (ERROR, throttling 100/200, `metricsEnabled: false`).
+- Ingestion runs at 2048 MB with the failure function as its on-failure destination.
+- E13 finds 0 affected roles (118 scanned), and both flow logs report `SUCCESS`.
+- F2: the `AILA-prod-Critical` email subscription is confirmed (E12).
+- `postdeploy:prod`'s ECR garbage collection deleted 5 old image assets (2.5 GiB).
+
+**Still open:**
+- the quick checklist after the deploy, and E1
+- P1.1 deploy 2 (once the old proxies' `ClientConnections` stay at 0), P1.3, and P1.2's code change
+
+**Findings for future deploys:**
+- **Lambda asset hashes include git-ignored `__pycache__` folders** (for example `lambda/initializer`, `lambda/deleteModule`). Synthesizing from a clean tree (`git archive`, a fresh clone, CI) changes those functions' code hashes. For the initializer, that re-runs the DB initializer trigger. The initializer is idempotent (ADR-017), but expect the re-run when deploying from a clean tree.
+- `cdk diff` in change-set mode shows `{{changeSet:KNOWN_AFTER_APPLY}}` for Role, VpcConfig, LoggingConfig and Layers on every modified Lambda, and a bare `[~]` on the user pool's `LambdaConfig` and the identity pool's providers. These are references CloudFormation can't resolve yet, not changes. Check instead that the referenced resources aren't changed themselves.
+- ObservabilityStack's diff always reports "Omitted 1 changes because they are likely mangled non-ASCII characters", even at 0 differences. It's harmless.
+- Replacement check over a saved diff: `grep -n -E " (destroy|replace|may be replaced|orphan)$"`.
+
+## 2026-12-15 — Finding: a 939-page PDF times out ingestion at 300 s, and enrichment would exceed 900 s next
+
+**Symptom (prod, 21:00 UTC, right after the 2026-12-15 deploy):** a 56 MB, 939-page PDF stays at "Reading document", and the wizard shows "Timed out". The PDF holds 710 images, 11,480 text blocks, 61 tables and 39 formulas. This is not the 2026-11-24 out-of-memory crash: memory peaked at 520 of 2048 MB, and image fitting worked (18 images downscaled, all within the limits).
+
+**Root cause:** `ragIngestionFunction` has a 300 s timeout.
+- PDF extraction alone took 285.5 s, about 0.3 s per page. Building the IR took 1.2 s.
+- The function was killed 12 s into the image upload and IR persist (`Status: timeout`).
+- Images weren't the slow part. The cost is per page (text blocks, `find_tables`, `get_drawings`, page renders), and it adds up over 939 pages. The split between those steps wasn't profiled.
+
+**Why the wizard says "Timed out" while the status stays `ingesting`:**
+- The wizard stops polling after 300 s (`POLLING_TIMEOUT_SECONDS`).
+- A timeout kills the process, so the handler can't mark the file failed.
+- Lambda retries the async event twice (21:06, then about 21:13). Both retries hit the same timeout, because it's deterministic for the same file.
+- Only then does the event go to `ragIngestionFailureFunction`, about 18 min after the upload.
+
+**The next limits for a document this size:**
+- **Enrichment embeds one unit at a time** with Titan v2. Prod logs (Nov–Dec) show 80–115 ms per uncached unit. About 12,300 units would take 16–24 min, over the function's 900 s timeout. Embeddings are cached per unit, so SQS retries would make progress, but the first attempt would fail.
+- **`VISUAL_CAP` is 30 vision calls per document**, so 680 of the 710 images would get fallback descriptions.
+- **The IR embeds every image as base64 in one JSON.** Persisting it holds about 5 copies of the image bytes, and enrichment loads the whole document. That's estimated to fit for this file, but it grows with the image count.
+
+**What happened to this upload:**
+- All 3 attempts timed out (21:05, 21:11, 21:18).
+- The failure function ran 2 s after the third timeout (`condition: RetriesExhausted`): the first real use of the failure path in prod. Its update matched no rows, because the wizard had stopped polling at 21:15:10, still at `ingesting`. Closing the wizard discards the draft module and its files (`cleanup_module`).
+- The source PDF stayed in the IR bucket.
+- **Lesson for testing large files: keep the wizard open until the file finishes.**
+
+## 2026-12-15 — Decision: let large documents finish (900 s ingestion, no ingestion retries, parallel embeddings, wizard wording)
+
+Fixes the finding above. Implemented on `dev`.
+
+- **Ingestion timeout 300 → 900 s**, Lambda's maximum. At about 0.3 s per page, the 939-page PDF needs about 285 s to extract. Billing follows actual duration.
+- **Ingestion async retries 2 → 0.**
+  - The handler catches its own errors and marks the file `failed`. Only uncatchable crashes (timeout, out of memory) reach Lambda's retry, and those repeat for the same file.
+  - With a 900 s timeout, two retries would mean about 48 min before a file shows `failed`; now it's one attempt.
+  - Throttles and Lambda service errors are still retried by the async queue.
+  - **Trade-off:** a one-off transient crash now fails the file, and the instructor uploads it again.
+- **Parallel embeddings in enrichment: `EMBED_CONCURRENCY=4`**, set in CDK.
+  - **Sizing, from prod metrics:** about 60 tokens per Titan v2 call and about 10 calls/s per worker. 4 workers use about 145k of the account's **300k tokens/min** Titan v2 quota; requests (6,000/min) aren't the limit.
+  - **Headroom:** the rest is left for chat retrieval, which embeds every student question and silently answers without course material when it's throttled. There were 0 Titan throttles in 60 days before this change.
+  - **Expected:** about 12,300 units in about 5–7 min instead of 16–24.
+  - **`EmbeddingCache` is now thread-safe.** boto3 resources can't be shared between threads, so the constructing thread keeps its table and other threads build their own from a new boto3 session. Retrieval, single-threaded, behaves as before.
+  - **X-Ray needed no change.** Retrieval already makes boto3 and database calls in threads under `patch_all()`, with 0 missing-segment errors in prod (7 days).
+- **Wizard wording.**
+  - A file is labelled `timed_out` after 30 min instead of 5, and the label is "Still processing…" (blinking, styled as in progress) instead of "Timed out".
+  - Polling already continued after `timed_out`, and the label switches to Complete or Processing failed when the backend finishes.
+  - Not "check back later": leaving the wizard discards the draft and its files.
+  - **Side effect:** automatic topic suggestions (`shouldAutoGenerate`) now wait for a slow file instead of running without it after 5 min.
+- The ingestion entry in `lambdaFunctionInfos` now reads the function's timeout. It was a stale `300`, but it only feeds the Tier 1 duration alarm, which ingestion doesn't have, so no alarm changes.
+
+**Alternatives considered:**
+- **Faster PDF extraction** (profiling `find_tables` and `get_drawings`): not needed within 900 s; deferred.
+- **More embedding workers (8+):** would use nearly all of the token quota and throttle chat.
+- **Bedrock batch inference:** asynchronous (minutes to hours), a poor fit for an upload wizard.
+- **A page cap:** decide after testing the same PDF in dev.
+
+**Verification (local):**
+- Tests: CDK 50 suites / 480 tests, frontend 115 files / 661 tests, Python 1065 tests (Python 3.12, image requirements).
+- Offline dev synth against `HEAD`: only MultimodalRagStack changes (ingestion `Timeout` and `MaximumRetryAttempts`, `EMBED_CONCURRENCY`, and a new image for ingestion, its failure function, enrichment and retrieval). The prod synth shows the same; no alarm changes.
+
+**Still open:**
+- **Enrichment crashes** (timeout, out of memory) aren't caught. After 3 SQS receives the message goes to the dead-letter queue, and the file stays `enriching`. Ingestion has an on-failure path; enrichment doesn't.
+- **The IR's base64 images**, and `VISUAL_CAP` (30 vision calls per document), as described in the finding.
+
+## 2026-12-15 — Decision: enrichment failure path, IR images by reference, vision cap 300, PDF page limit 1,000
+
+Closes the items left open by the previous entry. Implemented on `dev`. The page limit (1,000) and the vision cap (300) are the team's "for now" values: revisit them after the large-PDF test in dev.
+
+- **Enrichment failure path.**
+  - `ragIngestionFailureFunction` also empties the enrichment dead-letter queue (SQS trigger, batch 10). Each message marks its file `failed`, unless the file is already `complete`: a crash right after enrichment's final write can still exhaust the retries.
+  - The function keeps its name, because renaming would replace it and its alarms.
+  - The DLQ's visibility timeout is now 180 s (6× the consumer's 30 s, as AWS recommends).
+  - **Alarm:** the DLQ's depth now drops to 0 within seconds, so its critical alarm counts `NumberOfMessagesReceived` instead. The email, the Critical topic and the alarm count are unchanged.
+  - **Trade-off:** failed messages are no longer kept for replay; the instructor uploads the file again.
+  - **Alternative considered:** forwarding failed messages to a holding queue, to keep replay. It means one more queue and its IAM permissions.
+- **IR images by reference.**
+  - Ingestion already uploads each image to `images/{course}/{module}/{element_id}.png`. It now releases the bytes once the upload succeeds.
+  - The IR stores the `image_s3_key` with empty content (`content_in_s3: true`).
+  - `VisionService` downloads an image only when it describes it. Its S3 client is created once, under a lock, because vision calls run in parallel.
+  - An image whose upload failed stays base64-encoded. Older IRs still load, so there's no IR version bump.
+  - Enrichment's role already had `s3:GetObject` on the bucket.
+  - **During a deploy:** for a few seconds, an old enrichment function may read a new-format IR. Its images would then get the fallback description.
+- **Vision coverage: up to 300 calls per document** (was 30).
+  - **Spread across the document:** when there are more images than the cap, the ones described are spread evenly across the document, not the first N. That way every chapter of a textbook gets some.
+  - **Parallel and time-limited:** 6 run at a time, and none starts after 300 s, which keeps enrichment inside its 900 s timeout. Results stay in document order.
+  - **Inputs, from prod:** the median vision call takes 1.85 s (40 enrichments over 60 days). The Haiku 4.5 cross-region quota is 10,000 requests and 5M tokens per minute, shared with chat.
+  - **Cost:** estimated at about $0.0035 per image, so at most about $1.05 per document.
+  - **Settings, from CDK:** `VISION_CAP`, `VISION_CONCURRENCY` and `VISION_TIME_BUDGET_SECONDS`.
+- **PDF page limit: 1,000.** `MAX_PDF_PAGES` (from CDK; 0 disables it) is checked right after the PDF opens, before extraction, so a larger PDF is reported failed within seconds. Capacity is set by enrichment, estimated at about 1,000–1,400 pages within its 900 s; ingestion could take about 2,500.
+- **Failure reasons in the wizard.**
+  - `mark_failed` stores a short, instructor-facing reason in `Module_Files.metadata.processing_error`. No schema change; other metadata keys are kept.
+  - The status API returns the reason only for files that are `failed`, and the wizard shows it under "Processing failed".
+  - Reasons cover: unsupported type, size limit, page limit, unreadable file, unexpected error, timeout, out of memory, other crash, and enrichment giving up.
+- **Deploy note:** `cdk/lambda/lib` is one shared zip for 7 ApiGatewayStack functions. Changing `instructorFunction.js` redeploys all 7 with the same code.
+
+**Verification (local):**
+- **Tests:**
+  - Python 1,100: Python 3.12 with the image's requirements; includes a real PyMuPDF page-limit test and a test that parallel vision calls overlap.
+  - Frontend 116 files / 665 tests, with lint clean on the changed files.
+  - CDK 50 suites / 483 tests, and the type-check is clean. `async-rds-projection.test.ts` counted the RAG stack's SQS triggers (2), so it now names the three it expects, including the new DLQ trigger.
+- **Offline dev synth against `HEAD`, both rounds together:**
+  - MultimodalRagStack: the DLQ trigger and its permissions, the DLQ visibility timeout, the new environment variables, ingestion's timeout and retries, and a new image for ingestion, its failure function, enrichment and retrieval.
+  - ObservabilityStack: the enrichment DLQ alarm replaced, and the dashboard reference updated.
+  - ApiGatewayStack: the 7 shared-zip functions.
