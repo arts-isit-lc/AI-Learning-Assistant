@@ -27,4 +27,7 @@ psycopg2-binary>=2.9.9
 # uploads (python-pptx -> PIL.Image.open).
 pillow>=13.0.0
 urllib3>=2.8.0
-soupsieve>=2.9.0
+# 4.0.0 fixes CVE-2026-126190 (GHSA-mmhr-3c5m-f64f): polynomial-time selector
+# matching on deeply nested HTML. The deployed image still had 3.0.4 from the
+# cached pip layer (2026-12-15 audit).
+soupsieve>=4.0.0

@@ -337,3 +337,33 @@ A `pip-audit` of the `requirements.txt` files was clean, but auditing `pip freez
 - ~~**CDK: 1 high** (`brace-expansion` bundled in `aws-cdk-lib` 2.268.0)~~ — **resolved 2026-10-26**: `aws-cdk-lib` 2.273.0 (first release bundling `brace-expansion` 5.0.12), `@aws-cdk/aws-amplify-alpha` 2.273.0-alpha.0, `aws-cdk` CLI 2.1145.0. CDK `npm audit`: 0. The upgrade's only deployed change is the app-wide `app` tag newly propagating to the three `AWS::RDS::DBProxyTargetGroup`s; 2.273's template validator flags this (`CloudFormation-Validate::F3002`) but the CloudFormation registry confirms `Tags` is supported and updatable, so the warning is a false positive.
 - ~~**Python 3.11 / Amazon Linux 2**~~ — **resolved 2026-10-26**: all Python Lambdas moved to `python3.12` (Amazon Linux 2023, glibc 2.34; Lambda deprecation 2028-10-31). The `psycopg2` layer was rebuilt for cp312, and the container images no longer need a compiler toolchain or the Pillow source build. All four images: 0 known vulnerabilities, about 200–260 MB.
 - **Not applicable:** PHP2Shell (no PHP), GitLab CVE-2026-110264 (GitHub is used), Go x509 (no Go), LiteLLM (not a dependency).
+
+## Remediation applied — 2026-12-15
+
+### Findings
+- **Deployed images ran on a stale base.** The local `public.ecr.aws/lambda/python:3.12` (linux/amd64) was from 2026-10-22, while the registry had 2026-12-15. 27 of the images' 89 OS packages had newer releases, including openssl, glibc, curl, krb5, libxml2, pcre2 and ca-certificates.
+  - **Why `docker pull` before a deploy wasn't enough:** CDK names a container image by a hash of its source folder and skips the build when an image with that name is already in ECR. A newer base image alone never triggers a rebuild. The chatbot, math and sqsTrigger images were last built on 2026-10-26.
+- **RAG image: `soupsieve` 3.0.4**, which has CVE-2026-126190 (GHSA-mmhr-3c5m-f64f): polynomial-time selector matching on deeply nested HTML. The floor `>=2.9.0` allowed it, and the cached pip layer kept it. A fresh `pip-audit -r requirements.txt` resolves 4.x and reports nothing; only auditing the image's own `pip freeze` found it.
+- **Frontend:**
+  - `react-router` 8.3.0 (high, GHSA-2rq8-3rm6-2w8f / GHSA-qhgm-jj2j-75wj). Exposure was low: the app is a data-router SPA with no server.
+  - The nested `katex` 0.16.47 under `rehype-katex` / `remark-math` (low). The chat rendered math with it while loading KaTeX 0.18's CSS.
+  - `fast-xml-parser` 5.10.1 (moderate).
+- **CDK tooling:** `aws-cdk-lib` ≤ 2.277.0 (bundled `semver` / `minimatch`), `cross-spawn` 7.0.6 (rated critical, Windows only), and the jest chain. All moderate DoS-class issues in build and test tooling, none deployed.
+
+### What was fixed
+
+| Area | Action | Result |
+|---|---|---|
+| All four images | `FROM` pinned by digest (`python:3.12@sha256:f2f1…6c44`, published 2026-12-15) with `scripts/update_lambda_base_image.py`; refreshing the pin is a source change, so all four images rebuild | Rebuilt RAG image: 0 of 89 OS packages behind the base |
+| RAG image | Floor `soupsieve>=4.0.0` | `pip-audit` of the rebuilt image: **0** (soupsieve 4.1.5) |
+| Frontend | `react-router` ^8.5.4; `"overrides": {"katex": "$katex"}` puts `rehype-katex` and `remark-math` on KaTeX 0.18.10; `npm audit fix` (`fast-xml-parser` 5.12.1) | `npm audit`: **0** |
+| CDK | `aws-cdk-lib` 2.279.0, `@aws-cdk/aws-amplify-alpha` 2.279.0-alpha.0, `aws-cdk` CLI 2.1150.0 (kept in step), `jest` 30.5.2, `ts-jest` 29.4.15, `npm audit fix` (`cross-spawn` 7.1.2) | 23 → **18 moderate**, jest only |
+
+### Verification
+- **RAG image:** rebuilt for linux/amd64 from the pinned base; `pip freeze` plus `pip-audit --no-deps --disable-pip` → 0 known vulnerabilities; OS packages match today's base.
+- **Frontend:** 117 test files / 671 tests, including a new KaTeX rendering test through `MarkdownMessage` (the earlier tests covered only the dollar-escaping helper). Lint 0 errors; build passes.
+- **CDK:** `npm test` passes, 51 suites / 490 tests. `tsc` clean. CLI 2.1150.0 synthesizes and lists all 7 stacks with no schema error.
+  - Offline dev and prod synth with 2.273 against 2.279, same code: the only template change is new code for two CDK-internal custom-resource handlers (the Trigger provider in DBFlowStack, and the VPC default security-group restriction in VpcStack). Their custom resources don't change, so nothing re-runs.
+
+### Still open
+- **CDK: 18 moderate, all in jest's `glob` / `minimatch`.** Two `glob` advisories cover every version up to 14.0.5, and jest pins `^13`. Clearing them needs `npm audit fix --force` (breaking) or forcing a new major of `glob` into the test runner. These are DoS and edge cases in file-pattern matching; jest only matches this repo's own test files, and none of it is deployed. Accepted.

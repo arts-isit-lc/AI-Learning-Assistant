@@ -633,3 +633,20 @@ Fixes the issues in the previous finding. Implemented on `dev`, not yet deployed
 - **`_store_in_pgvector` builds rows one batch at a time.** Measured on Postgres 17 + pgvector, 3,000 units: the extra Python memory peak fell from 63 MB to 3 MB, about 260 MB less for 12,460 units, at the same time (7.2 s). The real-database correctness checks still pass.
 
 **Not addressed:** the wizard generates topics once. If an instructor uploads another file after the first suggestions, that file's topics aren't suggested automatically.
+
+## 2026-12-15 — Decision: pin the Lambda base image by digest; dependency upgrades from the security review
+
+**Security review** of this session's code changes (the 4 commits on `dev`): no vulnerabilities at high confidence. The known-vulnerability scan found the problems below. Details and verification are in `docs/security-dependency-audit.md` (2026-12-15).
+
+- **Base image pinned by digest.** All four container Dockerfiles now use `FROM --platform=linux/amd64 public.ecr.aws/lambda/python:3.12@sha256:…`, refreshed with `scripts/update_lambda_base_image.py` (`--check` reports only).
+  - **Why:** CDK names an image by a hash of its source folder and skips the build when ECR already has it. A newer base image never reaches Lambda, so the 2026-10-26 advice to `docker pull` before deploying only worked when the code also changed.
+  - **Found:** the deployed images ran on a 2026-10-22 base, 27 OS packages behind (including openssl, glibc, curl, krb5 and libxml2).
+  - **Pinning also makes builds reproducible:** a refresh is a deliberate, committed change that rebuilds all four images.
+  - **Alternative rejected:** `docker pull` in `predeploy`, which doesn't trigger a rebuild.
+- **`soupsieve>=4.0.0`** (CVE-2026-126190) in the RAG image. The image had 3.0.4 from the cached pip layer, although the floor allowed 4.x.
+- **Frontend:** `react-router` ^8.5.4. `"overrides": {"katex": "$katex"}` so `rehype-katex` and `remark-math` use KaTeX 0.18.10; they asked for `^0.16`, which is affected, and rendered with 0.16 code under 0.18 CSS. `npm audit fix` updated `fast-xml-parser`. `npm audit` now reports 0.
+  - A KaTeX rendering test now guards the override; the earlier tests didn't render math.
+- **CDK:** `aws-cdk-lib` 2.279.0 and `@aws-cdk/aws-amplify-alpha` 2.279.0-alpha.0 (pinned exactly, in step), CLI `aws-cdk` 2.1150.0, `jest` 30.5.2, `ts-jest` 29.4.15.
+  - The library upgrade's only template change (dev and prod, synthesized offline with 2.273 and 2.279) is new code for two CDK-internal custom-resource handlers: the Trigger provider and the VPC default security-group restriction. Nothing re-runs.
+  - CDK `npm test`: 51 suites / 490 tests pass on 2.279.
+  - **Accepted:** 18 moderate advisories in jest's `glob` / `minimatch` (development only; a fix needs a breaking `--force`).

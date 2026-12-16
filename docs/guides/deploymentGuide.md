@@ -382,6 +382,13 @@ cdk deploy --all --parameters AILA-AmplifyStack:githubRepoName=AI-Learning-Assis
 
 If you have trouble running the commands, try removing all the \ and run it in one line.
 
+**Keep the container images patched.** The four container Lambdas (`multimodal_rag_v2`, `chatbot_v2`, `math_compute`, `sqsTrigger`) pin their base image, `public.ecr.aws/lambda/python:3.12`, by digest. AWS publishes a patched base image about weekly, and CDK rebuilds an image only when its folder changes, so the patches reach Lambda only when the pin moves. Before deploying, from the repository root:
+```
+python3 -I scripts/update_lambda_base_image.py --check
+python3 -I scripts/update_lambda_base_image.py
+```
+The first command reports whether the pins are current. The second updates the four Dockerfiles; commit them, then deploy, and all four images rebuild.
+
 ## Post-Deployment
 ### Step 1: Build AWS Amplify App
 

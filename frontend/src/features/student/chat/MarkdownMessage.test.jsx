@@ -31,3 +31,26 @@ describe("MarkdownMessage", () => {
     expect(screen.getByText("world").tagName).toBe("STRONG")
   })
 })
+
+describe("MarkdownMessage math rendering", () => {
+  // rehype-katex and remark-math are forced onto the app's KaTeX 0.18 by an
+  // npm override (KaTeX < 0.18.2 has GHSA-238p-pmpm-9mq7; CLAUDE_HISTORY.md,
+  // 2026-12-15). Rendering real math guards that override.
+  it("renders inline and display math with KaTeX, without errors", () => {
+    const { container } = render(
+      // Display math is fenced: $$ on lines of its own (remark-math v6).
+      <MarkdownMessage content={"Inline $x^2 + y^2$ and display:\n\n$$\n\\frac{a}{b} = \\sqrt{c}\n$$"} />
+    )
+    expect(container.querySelectorAll(".katex").length).toBe(2)
+    expect(container.querySelector(".katex-display")).not.toBeNull()
+    expect(container.querySelector(".katex-error")).toBeNull()
+    // KaTeX's accessible MathML copy carries the source expression.
+    expect(container.querySelector("annotation").textContent).toBe("x^2 + y^2")
+  })
+
+  it("leaves currency amounts as text", () => {
+    const { container } = render(<MarkdownMessage content="It costs $18 versus $42." />)
+    expect(container.querySelector(".katex")).toBeNull()
+    expect(container.textContent).toContain("$18 versus $42")
+  })
+})
