@@ -26,6 +26,7 @@ const { verifyStudentAccess, verifyStudentOwnsSession } = require("./accessContr
 const { parseUserAgent, getHeaderCaseInsensitive } = require("./userAgent.js");
 const { S3Client, GetObjectCommand } = require("@aws-sdk/client-s3");
 const { getSignedUrl } = require("@aws-sdk/s3-request-presigner");
+const { downloadOverrides } = require("./downloadOverrides.js");
 const { DynamoDBClient } = require("@aws-sdk/client-dynamodb");
 const { DynamoDBDocumentClient, BatchGetCommand } = require("@aws-sdk/lib-dynamodb");
 
@@ -1683,9 +1684,17 @@ exports.handler = async (event) => {
               break;
             }
             const s3Key = fileRecord.filepath;
+            // HTML and other active documents download instead of rendering
+            // as a live page at the bucket's address.
             const command = new GetObjectCommand({
               Bucket: BUCKET,
               Key: s3Key,
+              ...downloadOverrides(s3Key, {
+                downloadName: fileRecord.filename && fileRecord.filetype
+                  ? `${fileRecord.filename}.${fileRecord.filetype}`
+                  : undefined,
+                fileType: fileRecord.filetype,
+              }),
             });
             const presignedurl = await getSignedUrl(s3Client, command, {
               expiresIn: 3600,
@@ -1833,6 +1842,7 @@ exports.handler = async (event) => {
             const command = new GetObjectCommand({
               Bucket: BUCKET,
               Key: resolvedKey,
+              ...downloadOverrides(resolvedKey),
             });
             const url = await getSignedUrl(s3Client, command, {
               expiresIn: 3600,

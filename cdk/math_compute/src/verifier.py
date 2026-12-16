@@ -10,10 +10,10 @@ from dataclasses import dataclass
 
 import sympy
 from sympy import Matrix
-from sympy.parsing.sympy_parser import parse_expr
 
 from parser import ParseResult
 from compute import ComputeResult
+from safe_parse import safe_parse
 
 
 NUMERIC_TOLERANCE = 1e-10
@@ -147,7 +147,7 @@ def _verify_inverse(compute_result: ComputeResult) -> VerificationResult:
         )
 
     # Rebuild inverse matrix
-    inv_matrix = Matrix([[parse_expr(entry) for entry in row] for row in inv_values])
+    inv_matrix = Matrix([[safe_parse(entry) for entry in row] for row in inv_values])
 
     # Check A * A^-1 = I
     product = matrix * inv_matrix
@@ -200,8 +200,8 @@ def _verify_derivative(compute_result: ComputeResult) -> VerificationResult:
 
     try:
         var = sympy.Symbol(var_str)
-        original = parse_expr(original_str)
-        derivative = parse_expr(derivative_str)
+        original = safe_parse(original_str)
+        derivative = safe_parse(derivative_str)
 
         # Numeric check at 3 points
         test_points = [0.5, 1.0, 2.0]
@@ -256,8 +256,8 @@ def _verify_integral(compute_result: ComputeResult) -> VerificationResult:
 
     try:
         var = sympy.Symbol(var_str)
-        integral = parse_expr(integral_str)
-        original = parse_expr(original_str)
+        integral = safe_parse(integral_str)
+        original = safe_parse(original_str)
 
         # Differentiate the integral — should give back the original
         diff_of_integral = sympy.diff(integral, var)
@@ -300,11 +300,11 @@ def _verify_solve(compute_result: ComputeResult, parse_result: ParseResult) -> V
 
     try:
         var = sympy.Symbol(var_str)
-        expr = parse_expr(expr_str)
+        expr = safe_parse(expr_str)
 
         all_passed = True
         for sol_str in solutions:
-            sol = parse_expr(sol_str)
+            sol = safe_parse(sol_str)
             substituted = expr.subs(var, sol)
             simplified = sympy.simplify(substituted)
             if simplified != 0:

@@ -65,6 +65,47 @@ describe("AmplifyStack caching headers", () => {
   });
 });
 
+/** The App's CustomHeaders YAML, parsed into pattern -> { header: value }. */
+function customHeaders(template: Template): Map<string, Record<string, string>> {
+  const apps = template.findResources("AWS::Amplify::App");
+  const app = Object.values(apps)[0] as { Properties: { CustomHeaders: string } };
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const parsed = require("yaml").parse(app.Properties.CustomHeaders) as {
+    customHeaders: Array<{ pattern: string; headers: Array<{ key: string; value: string }> }>;
+  };
+  return new Map(
+    parsed.customHeaders.map((entry) => [
+      entry.pattern,
+      Object.fromEntries(entry.headers.map((h) => [h.key, h.value])),
+    ])
+  );
+}
+
+describe("AmplifyStack security headers", () => {
+  const SECURITY = {
+    "Strict-Transport-Security": "max-age=31536000; includeSubDomains",
+    "X-Frame-Options": "DENY",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "strict-origin-when-cross-origin",
+  };
+
+  it.each(["dev", "prod"])("%s: every header pattern carries the security headers", (env) => {
+    const headers = customHeaders(amplifyTemplate(env));
+    expect([...headers.keys()]).toEqual(["/index.html", "/assets/*", "**"]);
+    for (const [, set] of headers) {
+      expect(set).toMatchObject(SECURITY);
+      expect(set["Content-Security-Policy"]).toContain("frame-ancestors 'none'");
+    }
+  });
+
+  it("keeps each pattern's own Cache-Control, and none on the catch-all", () => {
+    const headers = customHeaders(amplifyTemplate());
+    expect(headers.get("/index.html")?.["Cache-Control"]).toBe("no-cache, no-store, must-revalidate");
+    expect(headers.get("/assets/*")?.["Cache-Control"]).toBe("public, max-age=31536000, immutable");
+    expect(headers.get("**")?.["Cache-Control"]).toBeUndefined();
+  });
+});
+
 describe("AmplifyStack canonical-domain redirect", () => {
   it("301-redirects the default domain to the dev custom domain", () => {
     amplifyTemplate("dev").hasResourceProperties("AWS::Amplify::App", {

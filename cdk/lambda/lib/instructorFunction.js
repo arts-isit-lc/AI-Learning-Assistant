@@ -214,6 +214,42 @@ exports.handler = async (event) => {
     return rows[0].is_draft === true || rows[0].has_access === true;
   };
 
+  // Routes that take a course_id (checked by the guard or inline) also take a
+  // concept_id or module_id. Each of those must belong to the checked course,
+  // or an instructor could write into a course they don't teach by naming
+  // another course's concept or module.
+  const conceptIsInCourse = async (conceptId, courseId) => {
+    const rows = await sqlConnection`
+        SELECT 1
+        FROM "Course_Concepts"
+        WHERE concept_id = ${conceptId}
+          AND course_id = ${courseId}
+        LIMIT 1;
+      `;
+    return rows.length > 0;
+  };
+
+  // A draft module (concept_id NULL) has no course yet, so it's accepted, as
+  // in instructorHasModuleAccess. A missing module returns false.
+  const moduleIsInCourseOrDraft = async (moduleId, courseId) => {
+    const rows = await sqlConnection`
+        SELECT
+          (cm.concept_id IS NULL) AS is_draft,
+          (cc.course_id = ${courseId}) AS in_course
+        FROM "Course_Modules" cm
+        LEFT JOIN "Course_Concepts" cc ON cc.concept_id = cm.concept_id
+        WHERE cm.module_id = ${moduleId}
+        LIMIT 1;
+      `;
+    if (rows.length === 0) return false;
+    return rows[0].is_draft === true || rows[0].in_course === true;
+  };
+
+  const forbidden = (message) => {
+    response.statusCode = 403;
+    response.body = JSON.stringify({ error: message });
+  };
+
   let data;
   try {
     const pathData = event.httpMethod + " " + event.resource;
@@ -828,6 +864,12 @@ exports.handler = async (event) => {
           const { module_prompt, key_topics } = JSON.parse(event.body || "{}");
 
           try {
+            // The guard checked course_id; the concept must be in that course.
+            if (!(await conceptIsInCourse(concept_id, course_id))) {
+              forbidden("The concept is not in this course");
+              break;
+            }
+
             // Check if a module with the same name already exists
             const existingModule = await sqlConnection`
                     SELECT * FROM "Course_Modules"
@@ -953,6 +995,24 @@ exports.handler = async (event) => {
 
           if (module_name) {
             try {
+              // The guard checked the module's course; the (possibly new)
+              // concept must be in that same course. A draft module has no
+              // course yet, so it can't be edited here (finalize_module
+              // links it to a course).
+              const sameCourse = await sqlConnection`
+                    SELECT 1
+                    FROM "Course_Modules" cm
+                    JOIN "Course_Concepts" current_concept ON current_concept.concept_id = cm.concept_id
+                    JOIN "Course_Concepts" target ON target.course_id = current_concept.course_id
+                    WHERE cm.module_id = ${module_id}
+                      AND target.concept_id = ${concept_id}
+                    LIMIT 1;
+                  `;
+              if (sameCourse.length === 0) {
+                forbidden("The concept is not in this module's course");
+                break;
+              }
+
               // Check if another module with the same name already exists under the same concept
               const existingModule = await sqlConnection`
                     SELECT * FROM "Course_Modules"
@@ -1787,6 +1847,21 @@ exports.handler = async (event) => {
             break;
           }
 
+          // The guard checked course_id. The body's module_id must be in that
+          // course (or a draft), or validation would overwrite another
+          // module's cached report.
+          if (scope === "module") {
+            if (typeof module_id !== "string" || !UUID_PATTERN.test(module_id)) {
+              response.statusCode = 400;
+              response.body = JSON.stringify({ error: "module_id must be a valid UUID" });
+              break;
+            }
+            if (!(await moduleIsInCourseOrDraft(module_id, course_id))) {
+              forbidden("The module is not in this course");
+              break;
+            }
+          }
+
           const startTime = Date.now();
           try {
             const conflictReport = await validatePrompt({
@@ -1965,6 +2040,13 @@ exports.handler = async (event) => {
               break;
             }
 
+            // The concept links the module to a course: it must be the
+            // course checked above.
+            if (!(await conceptIsInCourse(concept_id, course_id))) {
+              forbidden("The concept is not in this course");
+              break;
+            }
+
             // Check for duplicate module name within concept
             const duplicateCheck = await sqlConnection`
               SELECT module_id FROM "Course_Modules"
@@ -2072,14 +2154,27 @@ exports.handler = async (event) => {
 
             // Verify module status is draft or deleting (idempotent if already deleting)
             const moduleCheck = await sqlConnection`
-              SELECT module_id, status FROM "Course_Modules"
-              WHERE module_id = ${module_id};
+              SELECT
+                cm.module_id,
+                cm.status,
+                cm.concept_id,
+                (cc.course_id = ${course_id}) AS in_course
+              FROM "Course_Modules" cm
+              LEFT JOIN "Course_Concepts" cc ON cc.concept_id = cm.concept_id
+              WHERE cm.module_id = ${module_id};
             `;
 
             if (moduleCheck.length === 0) {
               // Already deleted — idempotent success
               response.statusCode = 200;
               response.body = JSON.stringify({ message: "Module cleaned up successfully" });
+              break;
+            }
+
+            // A module linked to a concept must be in the course checked
+            // above. A draft (no concept) has no course yet and is accepted.
+            if (moduleCheck[0].concept_id != null && moduleCheck[0].in_course !== true) {
+              forbidden("The module is not in this course");
               break;
             }
 

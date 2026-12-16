@@ -11,9 +11,9 @@ from typing import Any
 
 import sympy
 from sympy import Matrix, simplify
-from sympy.parsing.sympy_parser import parse_expr
 
 from parser import ParseResult
+from safe_parse import UnsafeExpressionError, safe_parse
 
 
 @dataclass
@@ -59,6 +59,12 @@ def execute_computation(parse_result: ParseResult) -> ComputeResult:
                 failure_reason="unsupported_operation",
                 error_message=f"Cannot compute on object type '{parse_result.object_type}'.",
             )
+    except UnsafeExpressionError as e:
+        return ComputeResult(
+            success=False,
+            failure_reason="parse_error",
+            error_message=f"The input is not a supported math expression: {e}",
+        )
     except sympy.SympifyError as e:
         return ComputeResult(
             success=False,
@@ -98,7 +104,7 @@ def _compute_expression_operation(parse_result: ParseResult) -> ComputeResult:
     expr_str = parse_result.expression_str or parse_result.sympy_input
 
     try:
-        expr = parse_expr(expr_str)
+        expr = safe_parse(expr_str)
     except Exception as e:
         return ComputeResult(
             success=False,
@@ -143,7 +149,7 @@ def _build_sympy_matrix(parse_result: ParseResult) -> Matrix:
     for row in rows:
         sympy_row = []
         for entry in row:
-            sympy_row.append(parse_expr(str(entry).strip()))
+            sympy_row.append(safe_parse(str(entry)))
         sympy_rows.append(sympy_row)
 
     return Matrix(sympy_rows)

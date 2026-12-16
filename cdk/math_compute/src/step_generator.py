@@ -12,7 +12,8 @@ from typing import Any
 
 import sympy
 from sympy import Matrix, Symbol, det, simplify, factor, solve, diff, integrate
-from sympy.parsing.sympy_parser import parse_expr
+
+from safe_parse import safe_parse
 
 
 @dataclass
@@ -79,7 +80,7 @@ def _build_matrix(parse_result: Any) -> Matrix:
     rows = parse_result.matrix_values
     sympy_rows = []
     for row in rows:
-        sympy_rows.append([parse_expr(str(entry).strip()) for entry in row])
+        sympy_rows.append([safe_parse(str(entry)) for entry in row])
     return Matrix(sympy_rows)
 
 
@@ -274,7 +275,7 @@ def _steps_inverse(parse_result: Any, compute_result: Any) -> list[SolutionStep]
 def _steps_derivative(parse_result: Any, compute_result: Any) -> list[SolutionStep]:
     """Generate steps for differentiation."""
     expr_str = parse_result.expression_str or parse_result.sympy_input
-    expr = parse_expr(expr_str)
+    expr = safe_parse(expr_str)
     var = sorted(expr.free_symbols, key=str)[0] if expr.free_symbols else Symbol("x")
 
     result = diff(expr, var)
@@ -337,7 +338,7 @@ def _identify_diff_rule(expr, var) -> str:
 def _steps_integral(parse_result: Any, compute_result: Any) -> list[SolutionStep]:
     """Generate steps for integration."""
     expr_str = parse_result.expression_str or parse_result.sympy_input
-    expr = parse_expr(expr_str)
+    expr = safe_parse(expr_str)
     var = sorted(expr.free_symbols, key=str)[0] if expr.free_symbols else Symbol("x")
 
     result = integrate(expr, var)
@@ -391,7 +392,7 @@ def _identify_integration_rule(expr, var) -> str:
 def _steps_solve(parse_result: Any, compute_result: Any) -> list[SolutionStep]:
     """Generate steps for solving equations."""
     expr_str = parse_result.expression_str or parse_result.sympy_input
-    expr = parse_expr(expr_str)
+    expr = safe_parse(expr_str)
     var = sorted(expr.free_symbols, key=str)[0] if expr.free_symbols else Symbol("x")
 
     solutions = solve(expr, var)

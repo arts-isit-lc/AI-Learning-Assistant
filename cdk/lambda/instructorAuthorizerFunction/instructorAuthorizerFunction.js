@@ -6,15 +6,23 @@ const secretsManager = new SecretsManagerClient();
 
 let { SM_COGNITO_CREDENTIALS } = process.env;
 
-// Return response
-const responseStruct = {
-  "principalId": "yyyyyyyy", // The principal user identification associated with the token sent by the client.
-  "policyDocument": {
-    "Version": "2012-10-17",
-    "Statement": []
-  },
-  "context": {}
-};
+// Build a new response for every call. This used to be one module-level
+// object reused by every warm invocation, so each call pushed another
+// statement onto the same policy and it grew without bound.
+function allowResponse(payload, methodArn) {
+  const parts = methodArn.split('/');
+  const resource = parts.slice(0, 2).join('/') + '*';
+  return {
+    principalId: payload.sub,
+    policyDocument: {
+      Version: "2012-10-17",
+      Statement: [
+        { Action: "execute-api:Invoke", Effect: "Allow", Resource: resource },
+      ],
+    },
+    context: { userId: payload.sub, email: payload.email },
+  };
+}
 
 // Create the verifier outside the Lambda handler (= during cold start),
 // so the cache can be reused for subsequent invocations. Then, only during the
@@ -58,21 +66,7 @@ exports.handler = async (event) => {
       throw new Error("Email address is not verified");
     }
 
-    // Modify the response output
-    const parts = event.methodArn.split('/');
-    const resource = parts.slice(0, 2).join('/') + '*';
-    responseStruct["principalId"] = payload.sub;
-    responseStruct["policyDocument"]["Statement"].push({
-      "Action": "execute-api:Invoke",
-      "Effect": "Allow",
-      "Resource": resource
-    });
-    responseStruct["context"] = {
-      "userId": payload.sub,
-      "email": payload.email
-    };
-
-    return responseStruct;
+    return allowResponse(payload, event.methodArn);
   } catch (error) {
     console.error("Authorization error:", error);
     // API Gateway wants this *exact* error message, otherwise it returns 500 instead of 401:

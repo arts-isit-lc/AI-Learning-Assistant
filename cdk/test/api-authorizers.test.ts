@@ -9,7 +9,7 @@
  *
  * aws-jwt-verify (a Lambda layer) and the Secrets Manager SDK (Lambda runtime)
  * are mocked virtually; each authorizer is loaded fresh per test because it
- * keeps its verifier and response object at module level.
+ * keeps its verifier at module level.
  */
 export {};
 
@@ -99,6 +99,27 @@ describe.each(AUTHORIZERS)("%s authorizer", (_name, path) => {
     mockVerify.mockResolvedValue({ sub: "user-sub", email: "prof@ubc.ca" });
 
     await expect(loadHandler(path)(event)).rejects.toThrow("Unauthorized");
+  });
+
+  it("returns a one-statement policy on every warm invocation", async () => {
+    // Regression: the response used to be a module-level object, and each call
+    // pushed one more statement onto it, so the policy grew per warm invocation.
+    const handler = loadHandler(path);
+    mockVerify.mockResolvedValueOnce({ sub: "sub-1", email: "a@ubc.ca", email_verified: true });
+    const first = await handler(event);
+    mockVerify.mockResolvedValueOnce({ sub: "sub-2", email: "b@ubc.ca", email_verified: true });
+    await handler(event);
+    mockVerify.mockResolvedValueOnce({ sub: "sub-3", email: "c@ubc.ca", email_verified: true });
+    const third = await handler(event);
+
+    expect(third.policyDocument.Statement).toHaveLength(1);
+    expect(third.policyDocument.Statement[0].Resource).toBe(
+      "arn:aws:execute-api:ca-central-1:123456789012:abc123/prod*"
+    );
+    expect(third.context).toEqual({ userId: "sub-3", email: "c@ubc.ca" });
+    // An earlier caller's response isn't changed by later calls.
+    expect(first).not.toBe(third);
+    expect(first.context).toEqual({ userId: "sub-1", email: "a@ubc.ca" });
   });
 
   it("rejects a token that fails verification", async () => {

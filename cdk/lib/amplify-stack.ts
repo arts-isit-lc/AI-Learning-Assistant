@@ -65,6 +65,30 @@ export class AmplifyStack extends cdk.Stack {
       "aila-owner-name"
     );
 
+    // Security headers on every response.
+    //   - Framing is refused (X-Frame-Options for older browsers, CSP
+    //     frame-ancestors for current ones), so other sites can't embed the
+    //     app for clickjacking. The app is never embedded (no LTI).
+    //   - HSTS: the app is only served over HTTPS (Amplify).
+    //   - nosniff and a referrer policy (the browser default, made explicit).
+    // The CSP holds only directives that can't break the SPA: no <object>,
+    // <embed> or <base> is used. A full CSP (script/connect/img/frame sources
+    // for API Gateway, Cognito, AppSync and S3) is a separate change that
+    // needs testing in a browser.
+    //
+    // AWS doesn't document how overlapping patterns combine, so each entry
+    // carries the full set it needs. That is correct whether Amplify merges
+    // all matching entries or uses the first match. `**` is needed because
+    // SPA deep links (e.g. /login/) are served by the 404 rewrite below and
+    // don't match /index.html.
+    const securityHeaders = {
+      "Strict-Transport-Security": "max-age=31536000; includeSubDomains",
+      "X-Frame-Options": "DENY",
+      "Content-Security-Policy": "frame-ancestors 'none'; object-src 'none'; base-uri 'self'",
+      "X-Content-Type-Options": "nosniff",
+      "Referrer-Policy": "strict-origin-when-cross-origin",
+    };
+
     const amplifyApp = new App(this, `${id}-amplifyApp`, {
       appName: `${id}-amplify`,
       sourceCodeProvider: new GitHubSourceCodeProvider({
@@ -95,11 +119,15 @@ export class AmplifyStack extends cdk.Stack {
       customResponseHeaders: [
         {
           pattern: "/index.html",
-          headers: { "Cache-Control": "no-cache, no-store, must-revalidate" },
+          headers: { ...securityHeaders, "Cache-Control": "no-cache, no-store, must-revalidate" },
         },
         {
           pattern: "/assets/*",
-          headers: { "Cache-Control": "public, max-age=31536000, immutable" },
+          headers: { ...securityHeaders, "Cache-Control": "public, max-age=31536000, immutable" },
+        },
+        {
+          pattern: "**",
+          headers: securityHeaders,
         },
       ],
     });

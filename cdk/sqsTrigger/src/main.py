@@ -131,6 +131,25 @@ def query_chat_logs(course_id):
         raise
 
 
+# A cell starting with one of these is read as a formula by Excel, LibreOffice
+# and Google Sheets (=HYPERLINK(...), +cmd|..., @SUM(...)). Tab and carriage
+# return are on OWASP's list because some importers strip them and then see one
+# of the others.
+_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def neutralize_formula(value):
+    """Prefix a text cell that would start a formula with ' so it stays text.
+
+    Student messages and module/concept names are free text, and the export is
+    opened by instructors in spreadsheet apps. Non-text cells (booleans,
+    timestamps, ids) are returned unchanged.
+    """
+    if isinstance(value, str) and value.startswith(_FORMULA_PREFIXES):
+        return "'" + value
+    return value
+
+
 def write_to_csv(data, course_id, instructor_email):
     """
     Writes the queried data to a CSV file.
@@ -155,7 +174,7 @@ def write_to_csv(data, course_id, instructor_email):
                 "user_id", "module_name", "concept_name", "session_id", 
                 "message", "sent_by_student", "competency_status", "timestamp"
             ])
-            writer.writerows(data)
+            writer.writerows([neutralize_formula(cell) for cell in row] for row in data)
 
         logger.info(f"CSV file created successfully: {file_path}")
         return file_path, file_name

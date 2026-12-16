@@ -85,6 +85,34 @@ def test_file_has_utf8_bom():
     assert "Pâtisserie".encode("utf-8") in raw
 
 
+@pytest.mark.parametrize("message", [
+    '=HYPERLINK("http://evil.example","click")',
+    "+cmd|' /C calc'!A0",
+    "-2+3",
+    "@SUM(A1:A2)",
+    "\t=1+1",
+    "\r=1+1",
+])
+def test_formula_cells_are_written_as_text(message):
+    """A student message a spreadsheet would run as a formula gets a leading '."""
+    rows = [("u1", "=Module", "Concept", "s1", message, True, "complete", "2026-12-15 10:00:00")]
+
+    file_path, _ = main.write_to_csv(rows, "course-formula", "prof@example.com")
+
+    data = _read_rows(file_path)[1]
+    assert data[4] == "'" + message
+    assert data[1] == "'=Module"  # instructor-written names too
+    assert data[2] == "Concept"
+    assert data[5] == "True"  # non-text cells unchanged
+
+
+def test_ordinary_text_is_unchanged():
+    assert main.neutralize_formula("What is 2 = 2?") == "What is 2 = 2?"
+    assert main.neutralize_formula("") == ""
+    assert main.neutralize_formula(None) is None
+    assert main.neutralize_formula(-5) == -5
+
+
 def test_error_path_propagates(monkeypatch):
     """Error case: an unwritable target dir raises (caller logs + re-raises)."""
     def boom(*a, **k):

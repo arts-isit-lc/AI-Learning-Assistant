@@ -724,3 +724,40 @@ Follow-up to the entry above. Its seven "still open" items are closed:
 **Verification:** CDK 58 suites / 555 tests; `tsc` clean. Python: all Lambda folders, chatbot (317) and sqsTrigger (9) pass. Frontend: 117 files / 679 tests, lint 0 errors, build OK. Offline dev synth against the previous commit: the only changes are the new resolver, the schema, `PreventUserExistenceErrors: ENABLED`, and code-only updates to the edited Lambdas. DBFlowStack doesn't change.
 
 **Deploy note:** while the stacks deploy, the chatbot and the AppSync schema update at different times. A new chatbot against the old schema gets "unknown argument recipient"; an old chatbot against the new filter has its chunks dropped. For those few minutes, replies arrive only through the POST response, or show the retry banner on turns longer than 29 s. Logs show "AppSync refused chat chunk". It clears when both stacks finish.
+
+## 2026-12-15 — Decision: math engine safe parser, course-bound module ids, CSV formulas, security headers, HTML downloads, authorizer responses
+
+Fixes for the findings of a follow-up security review.
+
+1. **High: the math engine ran student-supplied Python.**
+   - **Finding:** SymPy's `parse_expr` runs Python `eval`, and its default namespace includes the built-ins. A chat message such as "find the determinant of [[`__import__(chr(111)+chr(115)).getpid()`,0],[0,1]]" returned the process id. This was reproduced locally on the compute path and on `compare_expressions` (formula comparison from retrieval). The validator's entry regex allowed `_ . ( ) +` and letters. `compare.py`'s comment called its parsing "safe". It wasn't.
+   - **Decision:** one parser, `cdk/math_compute/src/safe_parse.py`, used by every parse in `compute.py`, `step_generator.py`, `verifier.py`, `rewrite_rules.py` and `compare.py`; the validator uses its check. It has four independent checks:
+     - a 500-character limit;
+     - a character allowlist (letters, digits, space, `+ - * / ^ ( ) . ,`; no `_`, quotes, brackets or `=`) and no `.` followed by a letter;
+     - names must be a listed math function or constant, or a variable of up to 8 letters/digits; Python keywords and the parser's helper names (`Symbol`, `Function`, …) are refused;
+     - `parse_expr` gets a namespace of only those SymPy objects plus `__builtins__: {}`. Without that key Python's `eval` inserts the real built-ins.
+   - Brackets (matrix steps in `rewrite_rules`) are split outside SymPy by `safe_parse_structured`, so the parser never sees them.
+   - The verifier re-parses SymPy's printed results, so the list includes the forms SymPy prints (`Piecewise`, `Ne`, `Integral`, `Derivative`, `erf`, `Si`, `lowergamma`, …). A round-trip check over common integrals and derivatives passes, except `exp_polar` (it has an underscore). There, the verifier takes its existing "skipped" path.
+   - **Rejected:** tightening only the validator regex (compute and compare don't go through it); sandboxing SymPy in a subprocess (heavier, and still needs input filtering).
+   - **Stop-gap not applied:** setting the math Lambda's reserved concurrency to 0 was suggested in the review. It's an AWS change and wasn't made from this session.
+   - **Behavior change:** subscripted names such as `a_11` are now refused (they parsed before). Allowing a narrow `letters_digits` form would be safe with the namespace check, but the review asked for no `_`.
+   - **Still open (Low):** exponent towers such as `9^9^9^9` still evaluate at parse time and run until the Lambda timeout. That limits the math feature's availability; it doesn't run code.
+2. **Medium/Low: module ids weren't tied to the checked course.**
+   - `create_module` and `finalize_module`: the `concept_id` must be in the course checked for `course_id`.
+   - `edit_module`: the target concept must be in the module's current course. A draft (no course) can't be edited there.
+   - `cleanup_module`: a module that has a concept must be in `course_id`.
+   - `validate_prompt` (module scope): `module_id` must be a UUID and in `course_id`.
+   - Each refusal is a 403, and nothing is written.
+   - **Accepted residual (unchanged):** draft modules (`concept_id IS NULL`) have no course link, so cleanup and validation still accept them (server-generated ids, known only to the creating browser). Linking drafts needs a `course_id` column.
+3. **Medium-low: spreadsheet formulas in exports.** The chat-log CSV (`sqsTrigger` `write_to_csv`) prefixes `'` to any text cell starting with `=`, `+`, `-`, `@`, tab or CR. The Insights tab's client-side analytics CSV does the same, for module names, and now also quotes cells containing CR.
+4. **Low: security headers (Amplify `CustomHeaders`):**
+   - HSTS (1 year, `includeSubDomains`), `X-Frame-Options: DENY`, `Content-Security-Policy: frame-ancestors 'none'; object-src 'none'; base-uri 'self'`, `nosniff`, `Referrer-Policy: strict-origin-when-cross-origin`.
+   - **Found:** on dev, SPA deep links (`/login/`) are served by the 404 rewrite and got none of the `/index.html` headers. So a `**` pattern is needed.
+   - AWS's current docs don't say how overlapping patterns combine. Each pattern therefore carries the full set: specific patterns first, `**` last. That is correct if Amplify merges matches or takes the first match. If it takes the last match, `/index.html` would lose its `Cache-Control`; check after deploying (below).
+   - **Not done:** a full CSP (script/connect/img/frame sources for API Gateway, Cognito, AppSync and S3). It needs testing in a browser; a `Report-Only` rollout first is the likely path.
+5. **Low: uploaded HTML opened as a live page.** Presigned GETs for `html`/`htm` (and `xhtml`, `xht`, `svg`, `xml`, if ever allowed) carry `response-content-disposition: attachment` with the user-facing file name, and `response-content-type: application/octet-stream`. This covers `GET /student/file_url`, `GET /student/figure_url` (`lambda/lib/downloadOverrides.js`) and the instructor file list (`getFilesFunction`). In the student reference panel an HTML file now downloads, as DOCX/PPTX already did.
+6. **Reliability: authorizer responses.** The three API Gateway authorizers built their response in one module-level object and pushed a statement per warm call, so the policy grew without bound. Each call now returns a new one-statement policy.
+
+**Verification:** math engine 279 tests (65 new, including the reported payload through the handler, compute without the validator, and compare); the reported payload now returns `validation_failed` / `parse_failed`. sqsTrigger 16, getFilesFunction 13. CDK 60 suites / 590 tests (the new module-route tests fail against the old `instructorFunction.js`); `tsc` clean. Frontend 117 files / 680 tests, lint 0 errors, build OK. Offline dev synth against `HEAD` (clean copies, no ignored files): Amplify `CustomHeaders`, the `lambda/lib` functions (shared asset), the three authorizers, GetFilesFunction, SQSTrigger and math compute change; DBFlowStack doesn't.
+
+**After deploying to dev, check the headers:** `curl -sSI https://ocelia-dev.arts.ubc.ca/index.html`, `/login/` and one `/assets/*.js`. Expect the security headers on all three, `no-cache` still on index.html and `immutable` still on the asset. The Python tests ran in a uv-made Python 3.12 venv; `cdk/.venv` points at a removed Python 3.13.

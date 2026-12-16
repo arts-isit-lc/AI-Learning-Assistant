@@ -33,6 +33,18 @@ describe("analyticsToCsv", () => {
     expect(csv).toContain("vectors,10,5,80")
     expect(csv).toContain("matrices,4,2,40")
   })
+
+  it("keeps formula-like module names as text", () => {
+    const csv = analyticsToCsv([
+      { module_name: '=HYPERLINK("http://x","y")', message_count: 1, access_count: 1, perfect_score_percentage: 0 },
+      { module_name: "@SUM(A1)", message_count: 0, access_count: 0, perfect_score_percentage: "" },
+      { module_name: "-1 week", message_count: 0, access_count: 0, perfect_score_percentage: "" },
+    ])
+    const lines = csv.split("\n")
+    expect(lines[1]).toBe(`"'=HYPERLINK(""http://x"",""y"")",1,1,0`)
+    expect(lines[2]).toBe("'@SUM(A1),0,0,")
+    expect(lines[3]).toBe("'-1 week,0,0,")
+  })
 })
 
 describe("InsightsTab", () => {

@@ -1,5 +1,7 @@
 import os
 import json
+import re
+from urllib.parse import quote
 import boto3
 from botocore.config import Config
 import psycopg2
@@ -94,11 +96,36 @@ def list_files_in_s3_prefix(bucket, prefix):
 
     return files
 
-def generate_presigned_url(bucket, key):
+# Uploaded files are served from the bucket's S3 domain. An HTML upload opened
+# from its presigned URL would render as a live page at an AWS address (useful
+# for phishing), so active documents are signed as downloads instead.
+ACTIVE_DOCUMENT_EXTENSIONS = {"html", "htm", "xhtml", "xht", "svg", "xml"}
+
+
+def attachment_disposition(file_name):
+    """Content-Disposition with an ASCII fallback and the RFC 5987 UTF-8 name."""
+    name = re.sub(r'[\r\n"\\]', "_", str(file_name or "download"))
+    ascii_name = re.sub(r"[^A-Za-z0-9._ -]", "_", name)
+    return f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(name, safe='')}"
+
+
+def download_overrides(key, download_name=None):
+    """Extra get_object params: none, or a forced download for active documents."""
+    base_name = key.rsplit("/", 1)[-1]
+    _, dot, extension = base_name.rpartition(".")
+    if not dot or extension.lower() not in ACTIVE_DOCUMENT_EXTENSIONS:
+        return {}
+    return {
+        "ResponseContentDisposition": attachment_disposition(download_name or base_name),
+        "ResponseContentType": "application/octet-stream",
+    }
+
+
+def generate_presigned_url(bucket, key, download_name=None):
     try:
         return s3.generate_presigned_url(
             ClientMethod="get_object",
-            Params={"Bucket": bucket, "Key": key},
+            Params={"Bucket": bucket, "Key": key, **download_overrides(key, download_name)},
             ExpiresIn=300,
             HttpMethod="GET",
         )
@@ -176,9 +203,13 @@ def lambda_handler(event, context):
         # displays this key) with a presigned URL for the actual UUID-keyed object.
         document_files_urls = {}
         for object_name in document_files:
-            presigned_url = generate_presigned_url(BUCKET, f"{document_prefix}{object_name}")
             file_id = object_name.rsplit(".", 1)[0]  # strip extension -> UUID stem
             row = by_file_id.get(file_id)
+            presigned_url = generate_presigned_url(
+                BUCKET,
+                f"{document_prefix}{object_name}",
+                download_name=f"{row[0]}.{row[1]}" if row else None,
+            )
             if row:
                 filename, filetype, metadata = row
                 # Surface the canonical file_id inside metadata — the UI reads

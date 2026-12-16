@@ -11,6 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from parser import ParseResult
+from safe_parse import is_safe_expression
 
 
 MAX_MATRIX_SIZE = 10
@@ -154,13 +155,7 @@ def _is_valid_entry(entry: str) -> bool:
     except ValueError:
         pass
 
-    # Allow symbolic entries (single letter variables, simple expressions)
-    import re
-    if re.match(r"^[a-zA-Z_]\w*$", entry):
-        return True  # simple variable like 'a', 'x', 'lambda'
-
-    # Allow simple symbolic expressions (a+1, -b, 2*x)
-    if re.match(r"^[-+]?[\w.*/+\-^()]+$", entry):
-        return True
-
-    return False
+    # Symbolic entries (a, a+1, -b, 2*x, sqrt(2)) must pass the same checks
+    # compute applies before parsing, so a refused entry gets this friendly
+    # error instead of reaching SymPy.
+    return is_safe_expression(entry)

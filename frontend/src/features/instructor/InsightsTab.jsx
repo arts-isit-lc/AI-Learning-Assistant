@@ -47,10 +47,15 @@ function buildSummary(metric, rows) {
   return `Students have ${verb} ${plural(total, metric.noun)} across ${modules}. ${topName} has seen the most activity.`
 }
 
-/** Escape a CSV cell (quote when it contains a comma, quote, or newline). */
+/**
+ * Escape a CSV cell (quote when it contains a comma, quote, or line break).
+ * Text that a spreadsheet would read as a formula (=, +, -, @, tab, CR) gets a
+ * leading ' so a module name like =HYPERLINK(...) stays text.
+ */
 function csvCell(value) {
-  const s = String(value ?? "")
-  return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s
+  let s = String(value ?? "")
+  if (typeof value === "string" && /^[=+\-@\t\r]/.test(s)) s = `'${s}`
+  return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s
 }
 
 /** Serialize the analytics rows to CSV (exported for unit testing). */

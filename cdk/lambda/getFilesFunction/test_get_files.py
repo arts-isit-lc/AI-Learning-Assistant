@@ -83,7 +83,7 @@ def patched(monkeypatch):
     monkeypatch.setattr(
         gf, "list_files_in_s3_prefix", lambda bucket, prefix: [f"{_UUID1}.pdf", f"{_UUID2}.docx"]
     )
-    monkeypatch.setattr(gf, "generate_presigned_url", lambda bucket, key: f"https://signed/{key}")
+    monkeypatch.setattr(gf, "generate_presigned_url", lambda bucket, key, **kw: f"https://signed/{key}")
     # Access is allowed here; the denial paths are covered by the tests below.
     monkeypatch.setattr(gf, "authorize_instructor", lambda conn, event, course_id, module_id=None: None)
 
@@ -165,3 +165,51 @@ def test_orphan_s3_object_without_db_row_falls_back_to_raw_key(monkeypatch, patc
     monkeypatch.setattr(gf, "list_files_in_s3_prefix", lambda bucket, prefix: ["orphan-uuid.pdf"])
     files = _invoke()
     assert files["orphan-uuid.pdf"]["metadata"] is None
+
+
+# --- HTML uploads download instead of rendering -----------------------------
+
+class _RecordingS3:
+    def __init__(self):
+        self.params = None
+
+    def generate_presigned_url(self, ClientMethod, Params, ExpiresIn, HttpMethod):
+        self.params = Params
+        return "https://signed"
+
+
+@pytest.mark.parametrize("key", [f"courses/c/m/{_UUID1}.html", f"courses/c/m/{_UUID1}.HTM"])
+def test_html_is_signed_as_a_download(monkeypatch, key):
+    s3 = _RecordingS3()
+    monkeypatch.setattr(gf, "s3", s3)
+
+    gf.generate_presigned_url("b", key, download_name='Week 1 "notes".html')
+
+    assert s3.params["ResponseContentType"] == "application/octet-stream"
+    disposition = s3.params["ResponseContentDisposition"]
+    assert disposition.startswith("attachment; ")
+    assert 'filename="Week 1 _notes_.html"' in disposition
+    assert "filename*=UTF-8''Week%201%20_notes_.html" in disposition
+
+
+@pytest.mark.parametrize("key", [f"courses/c/m/{_UUID1}.pdf", f"courses/c/m/{_UUID1}.png", "courses/c/m/noext"])
+def test_other_files_are_signed_unchanged(monkeypatch, key):
+    s3 = _RecordingS3()
+    monkeypatch.setattr(gf, "s3", s3)
+
+    gf.generate_presigned_url("b", key)
+
+    assert s3.params == {"Bucket": "b", "Key": key}
+
+
+def test_handler_passes_the_human_name_for_the_download(monkeypatch, patched):
+    names = {}
+    monkeypatch.setattr(gf, "list_files_in_s3_prefix", lambda bucket, prefix: [f"{_UUID1}.pdf"])
+    monkeypatch.setattr(
+        gf, "generate_presigned_url", lambda bucket, key, download_name=None: names.setdefault(key, download_name)
+    )
+
+    gf.lambda_handler(_event(), _CTX)
+
+    assert names == {f"courses/c1/m1/{_UUID1}.pdf": "Algorithms_in_Production-v5.pdf"}
+

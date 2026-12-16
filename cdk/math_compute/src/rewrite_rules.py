@@ -14,7 +14,8 @@ from __future__ import annotations
 
 import sympy
 from sympy import simplify, expand, factor, cancel, trigsimp
-from sympy.parsing.sympy_parser import parse_expr
+
+from safe_parse import safe_parse, safe_parse_structured
 
 
 NUMERIC_TOLERANCE = 1e-8
@@ -33,8 +34,8 @@ def validate_final_answer(student_answer_str: str, expected_str: str) -> tuple[b
         (is_correct, feedback_message)
     """
     try:
-        student = parse_expr(student_answer_str)
-        expected = parse_expr(expected_str)
+        student = safe_parse(student_answer_str)
+        expected = safe_parse(expected_str)
 
         diff = simplify(student - expected)
 
@@ -79,8 +80,8 @@ def validate_step(previous_output_str: str, student_step_str: str, expected_outp
         return True, "Correct!"
 
     try:
-        student = parse_expr(student_step_str)
-        expected = parse_expr(expected_output_str)
+        student = safe_parse_structured(student_step_str)
+        expected = safe_parse_structured(expected_output_str)
 
         # Structured outputs (matrices, vectors, comma-separated tuples) can't
         # be compared with scalar subtraction. The fast path above already
@@ -96,7 +97,7 @@ def validate_step(previous_output_str: str, student_step_str: str, expected_outp
 
         # Check 2: Is it a valid algebraic rewrite of the previous state?
         if previous_output_str:
-            previous = parse_expr(previous_output_str)
+            previous = safe_parse_structured(previous_output_str)
             if not _is_structured(previous) and _is_valid_rewrite(previous, student):
                 return True, "Valid transformation! (Different form but algebraically equivalent.)"
 

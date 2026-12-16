@@ -3,8 +3,9 @@
 Best-effort: parses each side with SymPy (parse_expr + implicit multiplication;
 no LaTeX engine is bundled, so heavy-LaTeX inputs simply fail to parse) and
 reports whether they are symbolically equivalent. Unparseable/undecidable input
--> equivalent is None (unknown). Safe parsing only — parse_expr with an explicit
-transformation set, never eval / sympify of raw strings.
+-> equivalent is None (unknown). Both sides come from untrusted text (a student's
+message, an uploaded document), so each is parsed with safe_parse, never with
+parse_expr or sympify directly: those run Python eval.
 """
 
 from __future__ import annotations
@@ -15,9 +16,10 @@ import sympy
 from sympy.parsing.sympy_parser import (
     convert_xor,
     implicit_multiplication_application,
-    parse_expr,
     standard_transformations,
 )
+
+from safe_parse import safe_parse
 
 _TRANSFORMS = standard_transformations + (
     implicit_multiplication_application,
@@ -54,11 +56,11 @@ def _parse_side(text: str):
     is_equation = "=" in cleaned
     if is_equation:
         lhs, rhs = cleaned.split("=", 1)
-        expr = parse_expr(lhs, transformations=_TRANSFORMS) - parse_expr(
+        expr = safe_parse(lhs, transformations=_TRANSFORMS) - safe_parse(
             rhs, transformations=_TRANSFORMS
         )
     else:
-        expr = parse_expr(cleaned, transformations=_TRANSFORMS)
+        expr = safe_parse(cleaned, transformations=_TRANSFORMS)
     return expr, is_equation
 
 
