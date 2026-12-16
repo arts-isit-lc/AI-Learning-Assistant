@@ -1,12 +1,49 @@
 import os
 import json
 import boto3
+import psycopg2
 from aws_lambda_powertools import Logger
+from instructor_access import authorize_instructor, denied_response
 
 logger = Logger()
 
 s3 = boto3.client('s3')
+secrets_manager_client = boto3.client('secretsmanager')
 BUCKET = os.environ["BUCKET"]
+DB_SECRET_NAME = os.environ["SM_DB_CREDENTIALS"]
+RDS_PROXY_ENDPOINT = os.environ["RDS_PROXY_ENDPOINT"]
+
+# Cached across warm invocations
+connection = None
+db_secret = None
+
+
+def get_secret():
+    global db_secret
+    if db_secret is None:
+        response = secrets_manager_client.get_secret_value(SecretId=DB_SECRET_NAME)["SecretString"]
+        db_secret = json.loads(response)
+    return db_secret
+
+
+def connect_to_db():
+    """Connect through the RDS proxy (same pattern as getFilesFunction).
+
+    Used only for the instructor access check: this Lambda deletes S3 objects,
+    so it must confirm the caller teaches the course first.
+    """
+    global connection
+    if connection is None or connection.closed:
+        secret = get_secret()
+        connection = psycopg2.connect(
+            dbname=secret["dbname"],
+            user=secret["username"],
+            password=secret["password"],
+            host=RDS_PROXY_ENDPOINT,
+            port=secret["port"],
+            sslmode="require",
+        )
+    return connection
 
 @logger.inject_lambda_context
 def lambda_handler(event, context):
@@ -29,6 +66,27 @@ def lambda_handler(event, context):
             },
             'body': json.dumps("Missing required parameters: course_id, or module_id")
         }
+
+    # The authorizer only proves "is an instructor"; check they teach this course
+    # and that the module belongs to it before deleting its objects. The frontend
+    # calls this BEFORE delete_module, so the module row still exists here.
+    try:
+        denied = authorize_instructor(connect_to_db(), event, course_id, module_id)
+    except Exception:
+        logger.exception("Instructor access check failed")
+        return {
+            'statusCode': 500,
+            "headers": {
+                "Content-Type": "application/json",
+                "Access-Control-Allow-Headers": "*",
+                "Access-Control-Allow-Origin": "*",
+                "Access-Control-Allow-Methods": "*",
+            },
+            'body': json.dumps("Internal server error")
+        }
+    if denied:
+        logger.warning("Instructor access denied", extra={"course_id": course_id, "module_id": module_id, "status": denied})
+        return denied_response(denied)
 
     try:
         # V2 objects are keyed under courses/{course_id}/{module_id}/... (the

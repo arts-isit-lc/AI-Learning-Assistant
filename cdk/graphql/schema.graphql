@@ -1,16 +1,23 @@
+# Authorization: the default mode is the Lambda authorizer (lambda/lib/appsync.js),
+# which requires a valid Cognito ID token with a verified email. Clients only
+# subscribe. Publishing is IAM-only (@aws_iam), so only the backend Lambdas
+# (chatbot_v2, sqsTrigger) can push messages. The payload types allow both modes:
+# IAM for the publishing mutation, Lambda for delivery to subscribers.
 type Subscription {
   onNotify(request_id: String!): Notification
     @aws_subscribe(mutations: ["sendNotification"])
+    @aws_lambda
   onChatChunk(session_id: String!): ChatChunk
     @aws_subscribe(mutations: ["sendChatChunk"])
+    @aws_lambda
 }
 
-type Notification {
+type Notification @aws_iam @aws_lambda {
   message: String
   request_id: String
 }
 
-type ChatChunk {
+type ChatChunk @aws_iam @aws_lambda {
   session_id: String!
   chunk: String!
   done: Boolean!
@@ -26,7 +33,7 @@ type ChatChunk {
 }
 
 type Mutation {
-  sendNotification(message: String!, request_id: String!): Notification
+  sendNotification(message: String!, request_id: String!): Notification @aws_iam
   sendChatChunk(
     session_id: String!
     chunk: String!
@@ -37,7 +44,7 @@ type Mutation {
     llm_verdict: Boolean
     error: Boolean
     session_state: AWSJSON
-  ): ChatChunk
+  ): ChatChunk @aws_iam
 }
 
 type Query {

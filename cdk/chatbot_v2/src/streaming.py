@@ -1,8 +1,12 @@
 import json
+import os
 import time
 from typing import Iterator
+import boto3
 import httpx
 from aws_lambda_powertools import Logger
+from botocore.auth import SigV4Auth
+from botocore.awsrequest import AWSRequest
 
 from flags import STREAM_GUARDRAIL_DISABLED, USE_CONVERSE_STREAMING
 from guardrails import build_intervention_result
@@ -54,6 +58,28 @@ mutation SendChatChunk($session_id: String!, $chunk: String!, $done: Boolean!, $
 '''
 
 
+_boto_session = None
+
+
+def _signed_headers(url: str, body: str, credentials=None, region: str | None = None) -> dict:
+    """SigV4-sign an AppSync request with the Lambda's IAM role.
+
+    sendChatChunk is IAM-only (@aws_iam in the schema), so only principals
+    granted appsync:GraphQL on it can publish into a session's stream. The
+    chatbot role has that grant. The signature covers the exact body bytes, so
+    the caller must send `body` unchanged.
+    """
+    global _boto_session
+    if credentials is None:
+        if _boto_session is None:
+            _boto_session = boto3.Session()
+        credentials = _boto_session.get_credentials()
+    region = region or os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION")
+    request = AWSRequest(method="POST", url=url, data=body, headers={"Content-Type": "application/json"})
+    SigV4Auth(credentials, "appsync", region).add_auth(request)
+    return dict(request.headers.items())
+
+
 def _send(appsync_url: str, session_id: str, chunk: str, done: bool,
           llm_output=None, blocks=None, session_name=None,
           llm_verdict=None, error=False, session_state=None) -> None:
@@ -71,9 +97,20 @@ def _send(appsync_url: str, session_id: str, chunk: str, done: bool,
                 "error": error, "session_state": json.dumps(session_state) if session_state is not None else None,
             },
         }
-        headers = {"Content-Type": "application/json", "Authorization": "API_KEY"}
+        body = json.dumps(payload)
+        headers = _signed_headers(appsync_url, body)
         with httpx.Client(timeout=10.0) as client:
-            client.post(appsync_url, headers=headers, json=payload)
+            resp = client.post(appsync_url, headers=headers, content=body)
+        # AppSync reports auth and resolver failures either as a non-200 status
+        # or as a 200 with an "errors" array. Surface both: a refused publish
+        # means the client's stream silently never arrives.
+        status = getattr(resp, "status_code", 200)
+        content = getattr(resp, "content", b"")
+        if status != 200 or (isinstance(content, (bytes, bytearray)) and b'"errors"' in content):
+            logger.warning("AppSync refused chat chunk", extra={
+                "session_id": session_id, "done": done, "status": status,
+                "response": content[:500].decode("utf-8", "replace") if isinstance(content, (bytes, bytearray)) else "",
+            })
     except Exception:
         logger.exception("Failed to send chat chunk to AppSync", extra={"session_id": session_id, "done": done})
 

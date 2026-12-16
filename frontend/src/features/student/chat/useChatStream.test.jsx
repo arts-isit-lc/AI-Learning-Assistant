@@ -29,7 +29,7 @@ class MockWebSocket {
 const chunk = (c) => ({ type: "data", payload: { data: { onChatChunk: { chunk: c } } } })
 const done = (extra) => ({ type: "data", payload: { data: { onChatChunk: { done: true, ...extra } } } })
 
-const getAuth = vi.fn().mockResolvedValue({ email: "e@x.com" })
+const getAuth = vi.fn().mockResolvedValue({ email: "e@x.com", token: { toString: () => "id.jwt.token" } })
 const postRaw = vi.fn().mockResolvedValue({ ok: false })
 const putRaw = vi.fn().mockResolvedValue({ ok: true })
 vi.mock("@/services/api", () => ({
@@ -50,7 +50,6 @@ function makeWrapper() {
 
 beforeEach(() => {
   vi.stubEnv("VITE_GRAPHQL_WS_URL", "https://abc.appsync-api.us-east-1.amazonaws.com/graphql")
-  vi.stubEnv("VITE_API_KEY", "da2-testkey")
   global.WebSocket = MockWebSocket
   MockWebSocket.last = null
   postRaw.mockResolvedValue({ ok: false })
@@ -64,6 +63,46 @@ const session = { session_id: "s1", session_name: "New chat" }
 const messagesKey = queryKeys.sessions.messages("s1")
 
 describe("useChatStream", () => {
+  it("authorizes the stream with the Cognito ID token, not an API key", async () => {
+    const { Wrapper } = makeWrapper()
+    const { result } = renderHook(() => useChatStream({ courseId: "c1", moduleId: "m1" }), {
+      wrapper: Wrapper,
+    })
+
+    await act(async () => {
+      await result.current.runTurn({ session, messageContent: "hi" })
+    })
+
+    const ws = MockWebSocket.last
+    const header = JSON.parse(atob(new URL(ws.url).searchParams.get("header")))
+    expect(header).toEqual({ host: "abc.appsync-api.us-east-1.amazonaws.com", Authorization: "id.jwt.token" })
+
+    act(() => ws.open())
+    const start = ws.sent.map((m) => JSON.parse(m)).find((m) => m.type === "start")
+    expect(start.payload.extensions.authorization.Authorization).toBe("id.jwt.token")
+    expect(JSON.parse(start.payload.data).variables).toEqual({ session_id: "s1" })
+    expect(ws.sent.join("")).not.toContain("API_KEY")
+  })
+
+  it("ends the turn with the retry banner when the chatbot refuses access", async () => {
+    postRaw.mockImplementation(async (path) =>
+      path === "student/chatbot-v2" ? { ok: false, status: 403 } : { ok: true }
+    )
+    const { Wrapper } = makeWrapper()
+    const { result } = renderHook(() => useChatStream({ courseId: "c1", moduleId: "m1" }), {
+      wrapper: Wrapper,
+    })
+
+    await act(async () => {
+      await result.current.runTurn({ session, messageContent: "hi" })
+    })
+
+    // No watchdog wait: the 403 finalizes the turn as an error.
+    await waitFor(() => expect(result.current.retryError).toMatchObject({ sessionId: "s1", messageContent: "hi" }))
+    expect(result.current.isTyping).toBe(false)
+    postRaw.mockReset()
+  })
+
   it("streams a turn and writes the final message into the messages cache", async () => {
     const { client, Wrapper } = makeWrapper()
     const { result } = renderHook(() => useChatStream({ courseId: "c1", moduleId: "m1" }), {

@@ -11,6 +11,7 @@ Deterministic: httpx + AppSync are faked; no network, no Bedrock.
 from __future__ import annotations
 
 import json
+import json as _json
 import os
 import sys
 from unittest.mock import MagicMock
@@ -32,14 +33,18 @@ class _FakeClient:
     def __exit__(self, *exc):
         return False
 
-    def post(self, url, headers=None, json=None):
-        self._sink.append({"url": url, "headers": headers, "json": json})
-        return MagicMock(status_code=200)
+    def post(self, url, headers=None, json=None, content=None):
+        # _send posts the exact signed bytes (content=); decode for assertions.
+        payload = json if content is None else _json.loads(content)
+        self._sink.append({"url": url, "headers": headers, "json": payload, "content": content})
+        return MagicMock(status_code=200, content=b'{"data":{}}')
 
 
 def _capture(monkeypatch):
     sink = []
     monkeypatch.setattr(streaming.httpx, "Client", lambda *a, **k: _FakeClient(sink))
+    # Signing is covered by test_appsync_signing.py; use a fixed header here.
+    monkeypatch.setattr(streaming, "_signed_headers", lambda url, body: {"Authorization": "AWS4-HMAC-SHA256 test"})
     return sink
 
 

@@ -3,6 +3,7 @@
 import os
 import json
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
@@ -147,6 +148,80 @@ def _get_db_connection():
             f"host={DB_PROXY_ENDPOINT} port={secret['port']} sslmode=require"
         )
     return _db_connection
+
+
+# One query proves the whole chain: the session belongs to the caller (via their
+# enrolment's Student_Modules row), the module is that session's module, the
+# module is active, and it belongs to the requested course.
+_SESSION_ACCESS_SQL = '''
+    SELECT 1
+    FROM "Sessions" s
+    JOIN "Student_Modules" sm ON sm.student_module_id = s.student_module_id
+    JOIN "Enrolments" e ON e.enrolment_id = sm.enrolment_id
+    JOIN "Users" u ON u.user_id = e.user_id
+    JOIN "Course_Modules" cm ON cm.module_id = sm.course_module_id
+    JOIN "Course_Concepts" cc ON cc.concept_id = cm.concept_id
+    WHERE s.session_id = %s
+      AND u.user_email = %s
+      AND cm.module_id = %s
+      AND e.course_id = %s
+      AND cc.course_id = %s
+      AND cm.status = 'active'
+    LIMIT 1
+'''
+
+
+def _reset_db_connection() -> None:
+    global _db_connection
+    try:
+        if _db_connection is not None:
+            _db_connection.close()
+    except Exception:
+        pass
+    _db_connection = None
+
+
+def _caller_owns_session(email: str, course_id: str, module_id: str, session_id: str) -> bool:
+    """True iff the caller may chat in this session.
+
+    The student authorizer only proves "signed in". Without this check any
+    signed-in user could chat against any course's material (a removed student
+    kept full access), or name another student's session_id to pull that
+    student's history into the model's context and write into it. Same rule as
+    the student API's verifyStudentAccess + verifyStudentOwnsSession.
+
+    All three ids are uuid columns; a malformed one is refused without querying.
+    A warm connection the RDS proxy has dropped fails on first use, so a
+    connection error is retried once on a fresh connection. Any other error
+    propagates (the handler fails closed).
+    """
+    if not email:
+        return False
+    try:
+        sid, mid, cid = (str(uuid.UUID(str(v))) for v in (session_id, module_id, course_id))
+    except (ValueError, TypeError, AttributeError):
+        return False
+
+    for attempt in (1, 2):
+        conn = _get_db_connection()
+        try:
+            cur = conn.cursor()
+            try:
+                cur.execute(_SESSION_ACCESS_SQL, (sid, email, mid, cid, cid))
+                return cur.fetchone() is not None
+            finally:
+                cur.close()
+        except (psycopg2.OperationalError, psycopg2.InterfaceError):
+            _reset_db_connection()
+            if attempt == 2:
+                raise
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            raise
+    return False
 
 
 def _get_allowed_file_ids(module_id: str) -> list[str]:
@@ -452,6 +527,13 @@ def _session_state_view(state) -> dict:
     }
 
 
+def _caller_email(event) -> str:
+    """The email the API Gateway authorizer proved, or "" if absent."""
+    request_context = (event or {}).get("requestContext") or {}
+    authorizer = request_context.get("authorizer") or {}
+    return authorizer.get("email") or ""
+
+
 @logger.inject_lambda_context(clear_state=True)
 def handler(event, context):
     """Chatbot V2 Lambda handler — full learning pipeline orchestration."""
@@ -474,10 +556,8 @@ def handler(event, context):
         body = json.loads(event.get("body", "{}") or "{}")
         message_content = body.get("message_content", "")
 
-        # Extract email from authorizer context (for RDS projection + engagement logging)
-        request_context = event.get("requestContext", {})
-        authorizer_ctx = request_context.get("authorizer", {})
-        user_email = authorizer_ctx.get("email", "") or query_params.get("email", "")
+        # The caller is the email the authorizer proved, never a query parameter.
+        user_email = _caller_email(event)
 
         # Validate required params
         if not course_id:
@@ -497,6 +577,27 @@ def handler(event, context):
         # streaming.py's per-stream ttft_ms (time to first token).
         _t0 = time.perf_counter()
         _timings: dict = {}
+
+        # Step 0: Authorization. The caller must be enrolled in the course and
+        # own this session of this (active) module. Refusals stream nothing: the
+        # stream belongs to the session, and the caller is not its owner. A DB
+        # failure fails closed (503) and ends the owner's stream with an error,
+        # like the other DB-failure paths.
+        if not user_email:
+            return {"statusCode": 401, "headers": CORS_HEADERS, "body": json.dumps("Unauthorized")}
+        try:
+            _t = time.perf_counter()
+            has_access = _caller_owns_session(user_email, course_id, module_id, session_id)
+            _timings["access_check_ms"] = round((time.perf_counter() - _t) * 1000, 2)
+        except (psycopg2.Error, botocore.exceptions.ClientError):
+            logger.exception("Access check failed (database unavailable)")
+            _stream_final(session_id, error=True)
+            return {"statusCode": 503, "headers": CORS_HEADERS, "body": json.dumps("Service temporarily unavailable")}
+        if not has_access:
+            logger.warning("Chat access denied: caller is not enrolled or does not own the session",
+                           extra={"module_id": module_id})
+            return {"statusCode": 403, "headers": CORS_HEADERS, "body": json.dumps("Forbidden")}
+
         # Wall-clock turn start = the user message's time_sent. Threaded into
         # every persist path so RDS history ordering reflects TURN time, not
         # (async) write time (see _utc_now_iso). The AI message's time_sent is

@@ -650,3 +650,43 @@ Fixes the issues in the previous finding. Implemented on `dev`, not yet deployed
   - The library upgrade's only template change (dev and prod, synthesized offline with 2.273 and 2.279) is new code for two CDK-internal custom-resource handlers: the Trigger provider and the VPC default security-group restriction. Nothing re-runs.
   - CDK `npm test`: 51 suites / 490 tests pass on 2.279.
   - **Accepted:** 18 moderate advisories in jest's `glob` / `minimatch` (development only; a fix needs a breaking `--force`).
+
+## 2026-12-15 — Decision: authorization fixes from the whole-application security review
+
+A whole-application review (not just the branch diff) found authorization gaps that the 2026-08-06 grep-based audit had missed. That audit counted AppSync as secure because it used `AuthorizationType.LAMBDA`, but its authorizer allowed every request. Five were fixed together:
+
+1. **Instructor Lambdas outside `instructorFunction.js` didn't check course access:** `course_messages` (sqsFunction), `fetch_chatlogs`, `generate_presigned_url`, `get_all_files`, `delete_file` and `delete_module_s3`. Any instructor account with a course id could export that course's chat history or change its files, including after an admin switched their access off (B4).
+   - **Decision:** one rule everywhere. In Node it's `accessControl.instructorHasCourseAccess`, now also behind `instructorFunction`'s central guard. In Python it's a new layer, `lambda/instructorAccessLayer` (`authorize_instructor`).
+   - The identity comes from the authorizer only; chat-log routes reject an `instructor_email` that isn't the caller's, and exports are stored under the caller's own email.
+   - `deleteModule` moved into the VPC, and `getChatLogsFunction` got the database settings, for the check.
+   - **Drafts:** a module with `concept_id IS NULL` has no course link, so it's accepted, as in `instructorHasModuleAccess`. Linking drafts to a course would need a `course_id` column (schema migration), which was deferred.
+2. **Email change → impersonation and role escalation.** The pool let users change `email` without verifying it, the new value appeared in the ID token, every API identifies users by that claim, and `adjustUserRoles` copied the database role for that email into Cognito groups.
+   - **Decision:** `keepOriginal: { email: true }` (no replacement), so a change takes effect only after verification.
+   - All four authorizers (three API Gateway, one AppSync) reject tokens without `email_verified: true`, and `adjustUserRoles` skips unverified emails.
+   - **Rejected:** removing `email` from the client's write attributes, which would break sign-up (sign-up writes `email`).
+   - **Checked before choosing the strict check:** prod has 155 users, and the only unverified one is UNCONFIRMED (can't sign in). Dev has one confirmed, admin-created account with no `email_verified` attribute; it will be locked out until an admin marks it verified.
+3. **The AppSync authorizer allowed everyone.**
+   - **Decision:** it now verifies the Cognito ID token (same pool, client, groups and verified-email rule), with the cache TTL capped at the token's remaining life.
+   - The mutations are `@aws_iam` (IAM added as an additional mode). The chatbot and `sqsTrigger` sign with SigV4; `sqsTrigger` got `appsync:GraphQL` on `sendNotification`. The SPA sends the ID token (`services/appsyncRealtime.js`); `VITE_API_KEY` is gone.
+   - **Not done:** per-session subscription filtering (a signed-in user who knows another session's UUID can still watch it). The possible approach is an enhanced subscription filter on a recipient field. It was deferred to keep the change testable offline.
+4. **The chatbot didn't check enrolment or session ownership.**
+   - **Decision:** one query per turn (`_caller_owns_session`) proves session → enrolment → user → active module → course, timed as `access_check_ms`.
+   - A refusal returns 403 and streams nothing; the frontend ends the turn on 401/403. A database error fails closed (503, error streamed), after one reconnect retry for a stale warm connection.
+   - The email comes only from the authorizer.
+5. **Students could mark modules complete.** `update_module_score` trusted the `llm_verdict` relayed by the browser.
+   - **Decision:** a `true` claim is accepted only if one of the caller's own sessions for the module has `module_complete = true` in SessionState. The chatbot saves it before streaming the verdict, on every path, so there's no race.
+   - A `false` verdict, or an already-complete module, skips DynamoDB; scores only go up.
+   - **Rejected:** having the chatbot write the score, because RDS projection is asynchronous and the UI refreshes the badge after this call.
+
+**Verification:** CDK 55 suites / 532 tests; Python lambdas, chatbot (312), sqsTrigger (9) and multimodal_rag_v2 (1,184) pass; frontend 117 files / 676 tests, lint 0 errors, build OK. The offline dev synth against HEAD, both copies excluding ignored `__pycache__` files, changes only the intended resources. DBFlowStack doesn't change, so the initializer doesn't re-run.
+
+**Deploy order matters for 3:** push the frontend first and let Amplify finish (the new SPA works with the old allow-all authorizer), then deploy the stacks. The other way round breaks streaming until the SPA updates. A browser with the old SPA cached loses streaming until it reloads.
+
+**Still open (Low):**
+- `delete_session` has no ownership check.
+- `module_file_references` accepts other courses' file ids.
+- Bearer tokens are logged (student authorizer event, `generatePreSignedURL` `log_event=True`).
+- Access codes come from `Math.random()`.
+- `preventUserExistenceErrors` is off.
+- The undeployed `lambda/getPresignedURL` signs any key.
+- The authorizers' module-level `responseStruct` grows per warm invocation.

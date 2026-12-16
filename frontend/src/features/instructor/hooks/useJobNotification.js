@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useRef } from "react"
+import { getAuth } from "@/services/api"
+import { realtimeConnection } from "@/services/appsyncRealtime"
 
 const NOTIFY_TIMEOUT_MS = 180000
 
 /**
  * Subscribe to an AppSync `onNotify(request_id)` event for a long-running backend
  * job (chat-log export). Ported from the legacy inline WebSocket, modeled on the
- * student `useChatStream` setup (API_KEY auth, graphql-ws protocol).
+ * student `useChatStream` setup (Cognito ID token auth, graphql-ws protocol).
  *
  * `subscribe(requestId, { onNotify })` opens the socket and RESOLVES its promise
  * once the subscription is confirmed (`start_ack`) — so the caller can POST the
@@ -15,8 +17,12 @@ const NOTIFY_TIMEOUT_MS = 180000
 export function useJobNotification() {
   const wsRef = useRef(null)
   const timerRef = useRef(null)
+  // Bumped by close(): a subscribe still fetching its token when close() runs
+  // must not open a socket afterwards.
+  const generationRef = useRef(0)
 
   const close = useCallback(() => {
+    generationRef.current += 1
     if (timerRef.current) clearTimeout(timerRef.current)
     timerRef.current = null
     if (wsRef.current) {
@@ -30,21 +36,24 @@ export function useJobNotification() {
   }, [])
 
   const subscribe = useCallback(
-    (requestId, { onNotify } = {}) =>
-      new Promise((resolve, reject) => {
-        const tempUrl = import.meta.env.VITE_GRAPHQL_WS_URL
-        if (!tempUrl) {
-          reject(new Error("Realtime notifications are not configured."))
-          return
-        }
-        try {
-          const urlObj = new URL(tempUrl.replace("https://", "wss://"))
-          const host = new URL(tempUrl).hostname
-          urlObj.hostname = urlObj.hostname.replace("appsync-api", "appsync-realtime-api")
-          const header = { host, Authorization: `API_KEY=${import.meta.env.VITE_API_KEY}` }
-          const wsUrl = `${urlObj.toString()}?header=${btoa(JSON.stringify(header))}&payload=e30=`
+    async (requestId, { onNotify } = {}) => {
+      if (!import.meta.env.VITE_GRAPHQL_WS_URL) {
+        throw new Error("Realtime notifications are not configured.")
+      }
+      const generation = generationRef.current
+      // The realtime API authorizes with the user's Cognito ID token.
+      const { token } = await getAuth()
+      if (generation !== generationRef.current) {
+        throw new Error("Notification subscription was cancelled.")
+      }
+      const connection = realtimeConnection(token)
+      if (!connection) {
+        throw new Error("Realtime notifications are not configured.")
+      }
 
-          const ws = new WebSocket(wsUrl, "graphql-ws")
+      return new Promise((resolve, reject) => {
+        try {
+          const ws = new WebSocket(connection.url, "graphql-ws")
           wsRef.current = ws
 
           ws.onopen = () => {
@@ -60,10 +69,7 @@ export function useJobNotification() {
                     variables: { request_id: requestId },
                   }),
                   extensions: {
-                    authorization: {
-                      Authorization: `API_KEY=${import.meta.env.VITE_API_KEY}`,
-                      host,
-                    },
+                    authorization: connection.authorization,
                   },
                 },
               })
@@ -92,7 +98,8 @@ export function useJobNotification() {
         } catch (err) {
           reject(err)
         }
-      }),
+      })
+    },
     [close]
   )
 

@@ -20,6 +20,7 @@ from unittest.mock import MagicMock
 import pytest
 
 sys.path.insert(0, os.path.dirname(__file__))
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "instructorAccessLayer", "python"))
 sys.modules.setdefault("psycopg2", MagicMock())
 os.environ.setdefault("BUCKET", "test-bucket")
 os.environ.setdefault("SM_DB_CREDENTIALS", "db-secret")
@@ -72,6 +73,12 @@ class _FakeConn:
         pass
 
 
+@pytest.fixture(autouse=True)
+def _allow_access(monkeypatch):
+    # Access is allowed by default; the denial paths are covered below.
+    monkeypatch.setattr(df, "authorize_instructor", lambda conn, event, course_id, module_id=None: None)
+
+
 def _invoke(file_name="Algorithms_in_Production-v5", file_type="pdf"):
     event = {
         "queryStringParameters": {
@@ -79,9 +86,44 @@ def _invoke(file_name="Algorithms_in_Production-v5", file_type="pdf"):
             "module_id": "m1",
             "file_name": file_name,
             "file_type": file_type,
-        }
+        },
+        "requestContext": {"authorizer": {"email": "prof@ubc.ca"}},
     }
     return df.lambda_handler(event, _CTX)
+
+
+def test_denied_caller_gets_403_and_nothing_is_deleted(monkeypatch):
+    recorder: list[tuple] = []
+    seen = {}
+
+    def deny(conn, event, course_id, module_id=None):
+        seen.update(course_id=course_id, module_id=module_id)
+        return 403
+
+    monkeypatch.setattr(df, "authorize_instructor", deny)
+    monkeypatch.setattr(df, "connect_to_db", lambda: _FakeConn(recorder, (_UUID, None)))
+    fake_s3 = MagicMock()
+    monkeypatch.setattr(df, "s3", fake_s3)
+
+    resp = _invoke()
+    assert resp["statusCode"] == 403
+    assert seen == {"course_id": "c1", "module_id": "m1"}
+    # No DB delete and no S3 delete happened.
+    assert not [sql for sql, _ in recorder if "DELETE" in sql]
+    fake_s3.delete_objects.assert_not_called()
+
+
+def test_access_check_failure_returns_500_and_deletes_nothing(monkeypatch):
+    def boom(*a, **k):
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(df, "authorize_instructor", boom)
+    monkeypatch.setattr(df, "connect_to_db", lambda: _FakeConn([], (_UUID, None)))
+    fake_s3 = MagicMock()
+    monkeypatch.setattr(df, "s3", fake_s3)
+
+    assert _invoke()["statusCode"] == 500
+    fake_s3.delete_objects.assert_not_called()
 
 
 def test_deletes_stored_filepath_object_and_retrieval_units(monkeypatch):

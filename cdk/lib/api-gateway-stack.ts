@@ -163,6 +163,18 @@ export class ApiGatewayStack extends cdk.Stack {
       description: "Lambda layer containing the psycopg2 Python library",
     });
 
+    // Course-level authorization shared by the Python instructor Lambdas
+    // (file upload/list/delete, module S3 cleanup, chat-log download). Same rule
+    // as instructorFunction.js: the caller must teach the course. See
+    // lambda/instructorAccessLayer/python/instructor_access.py.
+    const instructorAccessLayer = new LayerVersion(this, "instructorAccessLayer", {
+      code: Code.fromAsset("./lambda/instructorAccessLayer", {
+        exclude: ["test_*.py", "__pycache__"],
+      }),
+      compatibleRuntimes: [Runtime.PYTHON_3_12],
+      description: "Instructor course-access check for the Python instructor Lambdas",
+    });
+
     // powertoolsLayer does not follow the format of layerList
     const powertoolsLayer = lambda.LayerVersion.fromLayerVersionArn(
       this,
@@ -226,6 +238,15 @@ export class ApiGatewayStack extends cdk.Stack {
       },
       selfSignUpEnabled: true,
       autoVerify: {
+        email: true,
+      },
+      // An email change takes effect only after the new address is verified.
+      // Without this, a user could set their email to someone else's address
+      // (Cognito's UpdateUserAttributes, using their own access token) and the
+      // unverified value went straight into their ID token. Every API identifies
+      // the user by that claim, and adjustUserRoles assigns the Cognito group
+      // stored for that email, so this was impersonation plus role escalation.
+      keepOriginal: {
         email: true,
       },
       userVerification: {
@@ -1395,7 +1416,7 @@ export class ApiGatewayStack extends cdk.Stack {
           RDS_PROXY_ENDPOINT: db.rdsProxyEndpoint,
         },
         functionName: `${id}-GeneratePreSignedURLFunc`,
-        layers: [powertoolsLayer, psycopgLayer],
+        layers: [powertoolsLayer, psycopgLayer, instructorAccessLayer],
       }
     );
 
@@ -1595,7 +1616,7 @@ export class ApiGatewayStack extends cdk.Stack {
         REGION: this.region,
       },
       functionName: `${id}-GetFilesFunction`,
-      layers: [psycopgLayer, powertoolsLayer],
+      layers: [psycopgLayer, powertoolsLayer, instructorAccessLayer],
     });
 
     // Override the Logical ID of the Lambda Function to get ARN in OpenAPI
@@ -1663,7 +1684,7 @@ export class ApiGatewayStack extends cdk.Stack {
         REGION: this.region,
       },
       functionName: `${id}-DeleteFileFunc`,
-      layers: [psycopgLayer, powertoolsLayer],
+      layers: [psycopgLayer, powertoolsLayer, instructorAccessLayer],
     });
 
     // Override the Logical ID of the Lambda Function to get ARN in OpenAPI
@@ -1719,16 +1740,31 @@ export class ApiGatewayStack extends cdk.Stack {
       tracing: lambda.Tracing.ACTIVE,
       logGroup: makeLogGroup(`${id}-DeleteModuleFunc`),
       memorySize: 128,
+      // In the VPC to reach the RDS proxy: it checks the caller teaches the
+      // course before deleting the module's objects.
+      vpc: vpcStack.vpc,
       environment: {
         // V2 files live in the irBucket (see generatePreSignedURL/getFilesFunction).
         // Was dataIngestionBucket, which no longer holds V2 files — so deleting a
         // module removed nothing from S3.
         BUCKET: ragStack.irBucket.bucketName,
         REGION: this.region,
+        SM_DB_CREDENTIALS: db.secretPathUser.secretName,
+        RDS_PROXY_ENDPOINT: db.rdsProxyEndpoint,
       },
       functionName: `${id}-DeleteModuleFunc`,
-      layers: [powertoolsLayer],
+      layers: [powertoolsLayer, psycopgLayer, instructorAccessLayer],
     });
+
+    // Read the DB credentials for the access check (secretPathUser, like the
+    // other instructor file Lambdas).
+    deleteModuleFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["secretsmanager:GetSecretValue"],
+        resources: [db.secretPathUser.secretArn],
+      })
+    );
 
     // Override the Logical ID of the Lambda Function to get ARN in OpenAPI
     const cfnDeleteModuleFunction = deleteModuleFunction.node
@@ -1841,6 +1877,9 @@ export class ApiGatewayStack extends cdk.Stack {
     //////////////////////////////
     //////////////////////////////
 
+    // AppSync authorizer: verifies the caller's Cognito ID token (same pool,
+    // client, groups and verified-email rule as the API Gateway authorizers).
+    // The pool and client ids are public identifiers, passed directly.
     const authHandler = new lambda.Function(this, `${id}-AuthHandler`, {
       runtime: lambda.Runtime.NODEJS_24_X,
       code: lambda.Code.fromAsset("lambda/lib"),
@@ -1848,6 +1887,11 @@ export class ApiGatewayStack extends cdk.Stack {
       tracing: lambda.Tracing.ACTIVE,
       logGroup: makeLogGroup(`${id}-AuthHandler`),
       functionName: `${id}-AuthHandler`,
+      layers: [jwt],
+      environment: {
+        USER_POOL_ID: this.userPool.userPoolId,
+        USER_POOL_CLIENT_ID: this.appClient.userPoolClientId,
+      },
     });
 
     // Grant X-Ray tracing permissions
@@ -1868,12 +1912,20 @@ export class ApiGatewayStack extends cdk.Stack {
       name: `${id}-EventApi`,
       definition: appsync.Definition.fromFile("./graphql/schema.graphql"),
       authorizationConfig: {
+        // Clients subscribe with their Cognito ID token (Lambda authorizer).
         defaultAuthorization: {
           authorizationType: appsync.AuthorizationType.LAMBDA,
           lambdaAuthorizerConfig: {
             handler: authHandler,
+            // Upper bound; the authorizer lowers it to the token's remaining life.
+            resultsCacheTtl: Duration.minutes(5),
           },
         },
+        // The backend publishes with SigV4. The schema marks the mutations
+        // @aws_iam, so only IAM principals granted appsync:GraphQL can push.
+        additionalAuthorizationModes: [
+          { authorizationType: appsync.AuthorizationType.IAM },
+        ],
       },
       xrayEnabled: true,
     });
@@ -2224,6 +2276,18 @@ export class ApiGatewayStack extends cdk.Stack {
 
     chatlogsBucket.grantRead(sqsTrigger);
 
+    // Publish the export-complete notification. sendNotification is IAM-only in
+    // the schema, so the worker signs the request (SigV4) and needs this grant.
+    sqsTrigger.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["appsync:GraphQL"],
+        resources: [
+          `arn:aws:appsync:${this.region}:${this.account}:apis/${this.eventApi.apiId}/types/Mutation/fields/sendNotification`,
+        ],
+      })
+    );
+
     // Add ListBucket permission explicitly
     sqsTrigger.addToRolePolicy(
       new iam.PolicyStatement({
@@ -2290,10 +2354,21 @@ export class ApiGatewayStack extends cdk.Stack {
       environment: {
         BUCKET: chatlogsBucket.bucketName,
         REGION: this.region,
+        // For the access check: the caller must still teach the course.
+        SM_DB_CREDENTIALS: db.secretPathUser.secretName,
+        RDS_PROXY_ENDPOINT: db.rdsProxyEndpoint,
       },
       functionName: `${id}-GetChatLogsFunction`,
-      layers: [psycopgLayer, powertoolsLayer],
+      layers: [psycopgLayer, powertoolsLayer, instructorAccessLayer],
     });
+
+    getChatLogsFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["secretsmanager:GetSecretValue"],
+        resources: [db.secretPathUser.secretArn],
+      })
+    );
 
     // Override the Logical ID of the Lambda Function to get ARN in OpenAPI
     const cfnGetChatLogsFunction = getChatLogsFunction.node

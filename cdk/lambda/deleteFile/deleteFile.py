@@ -3,6 +3,7 @@ import json
 import boto3
 import psycopg2
 from aws_lambda_powertools import Logger
+from instructor_access import authorize_instructor, denied_response
 
 logger = Logger()
 
@@ -143,6 +144,26 @@ def lambda_handler(event, context):
             },
             'body': json.dumps('Missing required parameters: course_id, module_id, file_name, or file_type')
         }
+
+    # The authorizer only proves "is an instructor"; check they teach this course
+    # and that the module belongs to it before deleting anything.
+    try:
+        denied = authorize_instructor(connect_to_db(), event, course_id, module_id)
+    except Exception:
+        logger.exception("Instructor access check failed")
+        return {
+            'statusCode': 500,
+            "headers": {
+                "Content-Type": "application/json",
+                "Access-Control-Allow-Headers": "*",
+                "Access-Control-Allow-Origin": "*",
+                "Access-Control-Allow-Methods": "*",
+            },
+            'body': json.dumps('Internal server error')
+        }
+    if denied:
+        logger.warning("Instructor access denied", extra={"course_id": course_id, "module_id": module_id, "status": denied})
+        return denied_response(denied)
 
     try:
         # Delete the DB row + the file's vector units first. This also resolves

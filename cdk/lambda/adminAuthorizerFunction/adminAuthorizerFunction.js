@@ -51,6 +51,11 @@ exports.handler = async (event) => {
 
   try {
     payload = await jwtVerifier.verify(accessToken);
+    // Every API identifies the caller by the email claim, so only accept
+    // a verified address (an unverified one could be someone else's).
+    if (payload.email_verified !== true) {
+      throw new Error("Email address is not verified");
+    }
     
     // Modify the response output
     const parts = event.methodArn.split('/');

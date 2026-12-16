@@ -38,6 +38,7 @@
  *   POST   /instructor/cleanup_module
  */
 const { initializeConnection } = require("./lib.js");
+const { instructorHasCourseAccess: sharedInstructorHasCourseAccess } = require("./accessControl.js");
 const { validatePrompt } = require("./validatePrompt.js");
 const { generateModuleTopics } = require("./generateTopics.js");
 const { S3Client, ListObjectsV2Command, DeleteObjectsCommand } = require("@aws-sdk/client-s3");
@@ -146,26 +147,12 @@ exports.handler = async (event) => {
     return code.match(/.{1,4}/g).join("-");
   }
 
-  // Single source of truth for "does this instructor currently have access to
-  // this course?". True iff they hold an instructor enrolment AND that enrolment
-  // has not been switched off by an admin via the OCELIA Access toggle (backend
-  // track B4 — Enrolments.access_enabled). `IS NOT FALSE` treats a legacy NULL
-  // as access-granted (the column is NOT NULL DEFAULT true, so this is only
-  // belt-and-suspenders). Every per-course guard routes through this so the
-  // toggle is honored consistently and the checks can't drift apart.
-  const instructorHasCourseAccess = async (email, courseId) => {
-    const rows = await sqlConnection`
-        SELECT 1
-        FROM "Enrolments" e
-        JOIN "Users" u ON u.user_id = e.user_id
-        WHERE u.user_email = ${email}
-          AND e.course_id = ${courseId}
-          AND e.enrolment_type = 'instructor'
-          AND e.access_enabled IS NOT FALSE
-        LIMIT 1;
-      `;
-    return rows.length > 0;
-  };
+  // "Does this instructor currently have access to this course?" Every
+  // per-course guard routes through this so the admin Access toggle (B4) is
+  // honored consistently. The rule itself lives in accessControl.js, shared
+  // with sqsFunction (chat-log export), so the checks can't drift apart.
+  const instructorHasCourseAccess = (email, courseId) =>
+    sharedInstructorHasCourseAccess(sqlConnection, email, courseId);
 
   // Concept-scoped variant: resolve the course from the concept
   // (Course_Concepts.course_id) and apply the same active-access check.

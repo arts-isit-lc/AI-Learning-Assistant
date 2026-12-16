@@ -87,6 +87,17 @@ describe('Cognito Security', () => {
    * next sign-in. If any of these is dropped, the orphaned-user bug (Confirmed in
    * Cognito, absent from the DB) can return.
    */
+  test('an email change only takes effect after the new address is verified', () => {
+    // Every API identifies users by the email claim, and adjustUserRoles copies
+    // the DB role for that email into Cognito groups. Without this setting an
+    // unverified email change went straight into the ID token.
+    apiTemplate.hasResourceProperties('AWS::Cognito::UserPool', {
+      UserAttributeUpdateSettings: {
+        AttributesRequireVerificationBeforeUpdate: ['email'],
+      },
+    });
+  });
+
   test('Cognito user pool wires PreSignUp, PostConfirmation, and PostAuthentication triggers', () => {
     apiTemplate.hasResourceProperties('AWS::Cognito::UserPool', {
       LambdaConfig: Match.objectLike({

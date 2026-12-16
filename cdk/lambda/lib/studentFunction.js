@@ -131,6 +131,49 @@ function summarizeModuleSessions(sessions) {
   };
 }
 
+/**
+ * Batch-read chatbot_v2 SessionState items (READ-ONLY) for the given
+ * session_ids. Callers pass ONLY ids from a query scoped to the caller, so this
+ * can't read someone else's state. 100 keys per BatchGet (the DynamoDB limit);
+ * unprocessed keys are retried, up to 4 attempts per batch. A missing item is a
+ * session that never persisted state (normal). Throws on a hard failure.
+ *
+ * @param {string[]} sessionIds
+ * @param {string[]} [attributes] optional projection (attribute names)
+ * @returns {Promise<Record<string, object>>} items keyed by session_id
+ */
+async function batchGetSessionStates(sessionIds, attributes) {
+  const bySession = {};
+  const projection = attributes
+    ? {
+        ProjectionExpression: attributes.map((_, i) => `#a${i}`).join(", "),
+        ExpressionAttributeNames: Object.fromEntries(attributes.map((a, i) => [`#a${i}`, a])),
+      }
+    : {};
+  for (let i = 0; i < sessionIds.length; i += 100) {
+    let keys = sessionIds.slice(i, i + 100).map((id) => ({ session_id: id }));
+    let attempts = 0;
+    while (keys.length > 0 && attempts < 4) {
+      const ddbResp = await ddbDocClient.send(
+        new BatchGetCommand({
+          RequestItems: { [SESSION_STATE_TABLE]: { Keys: keys, ...projection } },
+        })
+      );
+      const items = (ddbResp.Responses && ddbResp.Responses[SESSION_STATE_TABLE]) || [];
+      for (const item of items) {
+        bySession[item.session_id] = item;
+      }
+      const unprocessed = ddbResp.UnprocessedKeys && ddbResp.UnprocessedKeys[SESSION_STATE_TABLE];
+      keys = unprocessed && unprocessed.Keys ? unprocessed.Keys : [];
+      attempts += 1;
+    }
+  }
+  return bySession;
+}
+
+// Most sessions read when verifying a module completion claim.
+const MODULE_SCORE_MAX_SESSIONS = 100;
+
 // SQL conneciton from global variable at lib.js
 let sqlConnection = global.sqlConnection;
 
@@ -656,34 +699,12 @@ exports.handler = async (event) => {
             // session_ids the scoped join returned — no IDOR). A missing item is a
             // session that never persisted state (normal); only a hard failure sets
             // state_read_error and degrades to the Postgres-only structure.
-            const stateBySession = {};
+            let stateBySession = {};
             let stateReadError = false;
 
             if (SESSION_STATE_TABLE && sessionIds.length > 0) {
               try {
-                for (let i = 0; i < sessionIds.length; i += 100) {
-                  let keys = sessionIds
-                    .slice(i, i + 100)
-                    .map((id) => ({ session_id: id }));
-                  let attempts = 0;
-                  while (keys.length > 0 && attempts < 4) {
-                    const ddbResp = await ddbDocClient.send(
-                      new BatchGetCommand({
-                        RequestItems: { [SESSION_STATE_TABLE]: { Keys: keys } },
-                      })
-                    );
-                    const items =
-                      (ddbResp.Responses && ddbResp.Responses[SESSION_STATE_TABLE]) || [];
-                    for (const item of items) {
-                      stateBySession[item.session_id] = item;
-                    }
-                    const unprocessed =
-                      ddbResp.UnprocessedKeys &&
-                      ddbResp.UnprocessedKeys[SESSION_STATE_TABLE];
-                    keys = unprocessed && unprocessed.Keys ? unprocessed.Keys : [];
-                    attempts += 1;
-                  }
-                }
+                stateBySession = await batchGetSessionStates(sessionIds);
               } catch (ddbErr) {
                 console.error("course_progress DynamoDB read failed:", ddbErr);
                 stateReadError = true;
@@ -1379,19 +1400,24 @@ exports.handler = async (event) => {
         }
         break;
       case "POST /student/update_module_score":
+        // Marks a module complete (score 100) for the caller. The browser relays
+        // the chatbot's llm_verdict here, so the verdict itself can't be trusted:
+        // a student could send llm_verdict=true for any module. A claim of
+        // completion is accepted only if the chatbot recorded it, i.e. one of the
+        // caller's own sessions for this module has module_complete = true in the
+        // SessionState the chatbot saves BEFORE it streams the verdict. Scores
+        // only ever go up (0 -> 100); a false verdict changes nothing.
         if (
           event.queryStringParameters != null &&
           event.queryStringParameters.module_id &&
           event.queryStringParameters.student_email &&
-          event.queryStringParameters.course_id &&
-          event.queryStringParameters.llm_verdict
+          event.queryStringParameters.course_id
         ) {
           try {
             const moduleId = event.queryStringParameters.module_id;
             const studentEmail = event.queryStringParameters.student_email;
             const courseId = event.queryStringParameters.course_id;
-            const llmVerdict =
-              event.queryStringParameters.llm_verdict === "true"; // Convert to boolean
+            const claimsComplete = event.queryStringParameters.llm_verdict === "true";
 
             // Retrieve user_id from the Users table
             const userData = await sqlConnection`
@@ -1433,22 +1459,67 @@ exports.handler = async (event) => {
               break;
             }
 
-            // If llm_verdict is false and the current score is 100, just pass without updating
-            if (!llmVerdict && currentScore === 100) {
+            // Nothing to do: already complete, or the turn didn't claim completion.
+            // (This route is called after every chat turn, so skip DynamoDB here.)
+            if (currentScore === 100 || !claimsComplete) {
               response.statusCode = 200;
               response.body = JSON.stringify({
-                message: "No changes made. Module score is already 100.",
+                message: "No changes made.",
               });
               break;
             }
 
-            // Determine the new score based on llm_verdict
-            const newScore = llmVerdict ? 100 : 0;
+            if (!SESSION_STATE_TABLE) {
+              console.error("update_module_score: SESSION_STATE_TABLE is not configured; cannot verify completion");
+              response.statusCode = 503;
+              response.body = JSON.stringify({ error: "Service temporarily unavailable" });
+              break;
+            }
 
-            // Update the module score for the student
+            // The caller's own sessions for this module (scoped by studentModuleId,
+            // which came from the caller's enrolment), most recent first.
+            const sessionRows = await sqlConnection`
+                SELECT session_id
+                FROM "Sessions"
+                WHERE student_module_id = ${studentModuleId}
+                ORDER BY last_accessed DESC NULLS LAST
+                LIMIT ${MODULE_SCORE_MAX_SESSIONS}
+              `;
+            const sessionIds = sessionRows.map((r) => r.session_id);
+
+            let recordedComplete = false;
+            if (sessionIds.length > 0) {
+              try {
+                const states = await batchGetSessionStates(sessionIds, [
+                  "session_id",
+                  "module_complete",
+                ]);
+                recordedComplete = Object.values(states).some(
+                  (item) => item.module_complete === true
+                );
+              } catch (ddbErr) {
+                console.error("update_module_score: session state read failed:", ddbErr);
+                response.statusCode = 503;
+                response.body = JSON.stringify({ error: "Service temporarily unavailable" });
+                break;
+              }
+            }
+
+            if (!recordedComplete) {
+              console.warn(
+                "update_module_score: completion claimed but not recorded by the chatbot",
+                { moduleId, courseId }
+              );
+              response.statusCode = 200;
+              response.body = JSON.stringify({
+                message: "No changes made. Completion is not recorded for this module.",
+              });
+              break;
+            }
+
             await sqlConnection`
                 UPDATE "Student_Modules"
-                SET module_score = ${newScore}
+                SET module_score = 100
                 WHERE student_module_id = ${studentModuleId}
               `;
 

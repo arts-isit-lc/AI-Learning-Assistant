@@ -7,13 +7,23 @@ let sqlConnection = global.sqlConnection;
 const client = new CognitoIdentityProviderClient();
 
 exports.handler = async (event) => {
+  const { userName, userPoolId } = event;
+  const email = event.request.userAttributes.email;
+
+  // Roles are looked up by email and copied into Cognito groups, so only trust
+  // a verified address: an unverified one may be someone else's, and syncing on
+  // it would hand this user that person's role. The user pool's keepOriginal
+  // setting now stops such changes; this also covers any account changed
+  // before it was set. The authorizers reject unverified tokens as well.
+  if (event.request.userAttributes.email_verified !== "true") {
+    console.warn("adjustUserRoles: email not verified; skipping role sync");
+    return event;
+  }
+
   if (!sqlConnection) {
     await initializeConnection(SM_DB_CREDENTIALS, RDS_PROXY_ENDPOINT);
     sqlConnection = global.sqlConnection;
   }
-
-  const { userName, userPoolId } = event;
-  const email = event.request.userAttributes.email;
   // Carried from signup via Cognito standard attributes; may be absent.
   const givenName = event.request.userAttributes.given_name || null;
   const familyName = event.request.userAttributes.family_name || null;

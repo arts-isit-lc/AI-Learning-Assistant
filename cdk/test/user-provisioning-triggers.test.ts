@@ -117,6 +117,8 @@ function confirmationEvent(attrs: Record<string, string> = {}) {
     request: {
       userAttributes: {
         email: "nehasen@student.ubc.ca",
+        // Cognito sends attribute values as strings; confirmed users are verified.
+        email_verified: "true",
         ...attrs,
       },
     },
@@ -293,5 +295,47 @@ describe("adjustUserRoles (PostAuthentication) — self-heal net", () => {
     // only the SELECT ran; no self-heal INSERT
     const inserts = mockSql.calls.filter((c) => c.includes(INSERT_ROW));
     expect(inserts).toHaveLength(0);
+  });});
+
+// ---------------------------------------------------------------------------
+// PostAuthentication: never sync roles from an unverified email
+// ---------------------------------------------------------------------------
+describe("adjustUserRoles — unverified email", () => {
+  // The escalation this guards: a student changes their (unverified) email to an
+  // instructor's address, then signs in. Syncing would look up the instructor's
+  // DB row and move the student into the instructor group.
+  it("does nothing when the email is unverified, even if that email has a higher DB role", async () => {
+    mockGroups = ["student"];
+    mockSql.queueResult([{ roles: ["instructor"] }]); // would be the victim's row
+
+    const event = confirmationEvent({ email: "instructor@ubc.ca", email_verified: "false" });
+    const result = await postAuthHandler(event);
+
+    expect(result).toBe(event); // sign-in still completes
+    expect(mockSql.calls).toHaveLength(0); // no lookup, no self-heal insert
+    expect(mockCognitoSend).not.toHaveBeenCalled(); // no group change
+  });
+
+  it("does nothing when email_verified is absent", async () => {
+    mockGroups = ["student"];
+    const event = confirmationEvent();
+    delete event.request.userAttributes.email_verified;
+
+    await postAuthHandler(event);
+
+    expect(mockSql.calls).toHaveLength(0);
+    expect(mockCognitoSend).not.toHaveBeenCalled();
+  });
+
+  it("still syncs the group from the DB role when the email is verified", async () => {
+    mockGroups = ["student"];
+    mockSql.queueResult([{ roles: ["instructor"] }]);
+
+    await postAuthHandler(confirmationEvent({ email: "instructor@ubc.ca" }));
+
+    const groupChanges = mockCognitoSend.mock.calls
+      .map(([cmd]) => cmd?.input?.GroupName)
+      .filter(Boolean);
+    expect(groupChanges).toEqual(["student", "instructor"]); // removed, then added
   });
 });

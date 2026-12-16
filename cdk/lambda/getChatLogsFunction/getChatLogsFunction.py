@@ -1,14 +1,52 @@
 import os
 import json
 import boto3
+import psycopg2
 from botocore.config import Config
 from aws_lambda_powertools import Logger
+from instructor_access import authorize_instructor, caller_email, denied_response
 
 logger = Logger()
 
 # Environment variables
 REGION = os.environ["REGION"]
 BUCKET = os.environ["BUCKET"]
+DB_SECRET_NAME = os.environ["SM_DB_CREDENTIALS"]
+RDS_PROXY_ENDPOINT = os.environ["RDS_PROXY_ENDPOINT"]
+
+secrets_manager_client = boto3.client("secretsmanager")
+
+# Cached across warm invocations
+connection = None
+db_secret = None
+
+
+def get_secret():
+    global db_secret
+    if db_secret is None:
+        response = secrets_manager_client.get_secret_value(SecretId=DB_SECRET_NAME)["SecretString"]
+        db_secret = json.loads(response)
+    return db_secret
+
+
+def connect_to_db():
+    """Connect through the RDS proxy (same pattern as getFilesFunction).
+
+    Used only for the instructor access check: chat logs hold every student
+    message in the course, so the caller must currently teach it.
+    """
+    global connection
+    if connection is None or connection.closed:
+        secret = get_secret()
+        connection = psycopg2.connect(
+            dbname=secret["dbname"],
+            user=secret["username"],
+            password=secret["password"],
+            host=RDS_PROXY_ENDPOINT,
+            port=secret["port"],
+            sslmode="require",
+        )
+    return connection
 
 # AWS Clients
 s3 = boto3.client(
@@ -79,8 +117,34 @@ def lambda_handler(event, context):
             "body": json.dumps("Missing required parameters: course_id or instructor_email"),
         }
 
+    # Exports are stored per instructor ({course_id}/{instructor_email}/), so the
+    # email must be the caller's own: the authorizer's, never a different one
+    # from the query string. The caller must also still teach the course, so an
+    # instructor whose access was removed can't download earlier exports.
+    caller = caller_email(event)
+    if caller and instructor_email != caller:
+        logger.warning("instructor_email does not match the caller", extra={"course_id": course_id})
+        return denied_response(403)
     try:
-        log_prefix = f"{course_id}/{instructor_email}/"
+        denied = authorize_instructor(connect_to_db(), event, course_id)
+    except Exception:
+        logger.exception("Instructor access check failed")
+        return {
+            "statusCode": 500,
+            "headers": {
+                "Content-Type": "application/json",
+                "Access-Control-Allow-Headers": "*",
+                "Access-Control-Allow-Origin": "*",
+                "Access-Control-Allow-Methods": "*",
+            },
+            "body": json.dumps("Internal server error"),
+        }
+    if denied:
+        logger.warning("Instructor access denied", extra={"course_id": course_id, "status": denied})
+        return denied_response(denied)
+
+    try:
+        log_prefix = f"{course_id}/{caller}/"
 
         log_files = list_files_in_s3_prefix(BUCKET, log_prefix)
 

@@ -7,6 +7,8 @@ import httpx
 import time
 from datetime import datetime
 from aws_lambda_powertools import Logger
+from botocore.auth import SigV4Auth
+from botocore.awsrequest import AWSRequest
 
 # Structured logging via Powertools
 logger = Logger(service="sqs-trigger")
@@ -206,6 +208,21 @@ def update_completion_status(course_id, instructor_email, request_id):
         raise
 
 
+def _signed_headers(url, body, credentials=None):
+    """SigV4-sign an AppSync request with this Lambda's IAM role.
+
+    sendNotification is IAM-only (@aws_iam in the schema), so only principals
+    granted appsync:GraphQL on it can publish. The signature covers the exact
+    body bytes, so the caller must send `body` unchanged.
+    """
+    if credentials is None:
+        credentials = boto3.Session().get_credentials()
+    region = os.environ.get("AWS_REGION") or REGION
+    request = AWSRequest(method="POST", url=url, data=body, headers={"Content-Type": "application/json"})
+    SigV4Auth(credentials, "appsync", region).add_auth(request)
+    return dict(request.headers.items())
+
+
 def invoke_event_notification(request_id, message="Chat logs successfully uploaded"):
     try:
         query = """
@@ -216,7 +233,6 @@ def invoke_event_notification(request_id, message="Chat logs successfully upload
             }
         }
         """
-        headers = {"Content-Type": "application/json", "Authorization": "API_KEY"}
         payload = {
             "query": query,
             "variables": {
@@ -224,13 +240,15 @@ def invoke_event_notification(request_id, message="Chat logs successfully upload
                 "request_id": request_id,
             }
         }
+        body = json.dumps(payload)
+        headers = _signed_headers(APPSYNC_API_URL, body)
 
         # Delay to ensure client subscribes before mutation is sent 
         time.sleep(1)
 
         # Send the request to AppSync
         with httpx.Client() as client:
-            response = client.post(APPSYNC_API_URL, headers=headers, json=payload)
+            response = client.post(APPSYNC_API_URL, headers=headers, content=body)
             response_data = response.json()
 
             logger.info(f"RESPONSE: {response}")

@@ -4,6 +4,7 @@ import boto3
 import psycopg2
 from botocore.config import Config
 from aws_lambda_powertools import Logger
+from instructor_access import authorize_instructor, denied_response
 
 BUCKET = os.environ["BUCKET"]
 REGION = os.environ["REGION"]
@@ -175,6 +176,23 @@ def lambda_handler(event, context):
             'statusCode': 400,
             'body': json.dumps('Unsupported file type')
         }
+
+    # The authorizer only proves "is an instructor"; check they teach this course
+    # and that the module belongs to it before handing out an upload URL. This
+    # needs the database, so it fails closed when the DB isn't configured.
+    try:
+        if not (DB_SECRET_NAME and RDS_PROXY_ENDPOINT):
+            raise RuntimeError("Database is not configured; cannot authorize the upload")
+        denied = authorize_instructor(connect_to_db(), event, course_id, module_id)
+    except Exception:
+        logger.exception("Instructor access check failed")
+        return {
+            'statusCode': 500,
+            'body': json.dumps('Internal server error')
+        }
+    if denied:
+        logger.warning("Instructor access denied", extra={"course_id": course_id, "module_id": module_id, "status": denied})
+        return denied_response(denied)
 
     logger.info("Generating presigned URL", extra={
         "course_id": course_id,

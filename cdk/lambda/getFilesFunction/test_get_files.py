@@ -21,6 +21,7 @@ from unittest.mock import MagicMock
 import pytest
 
 sys.path.insert(0, os.path.dirname(__file__))
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "instructorAccessLayer", "python"))
 sys.modules.setdefault("psycopg2", MagicMock())
 os.environ.setdefault("REGION", "ca-central-1")
 os.environ.setdefault("BUCKET", "test-bucket")
@@ -83,13 +84,56 @@ def patched(monkeypatch):
         gf, "list_files_in_s3_prefix", lambda bucket, prefix: [f"{_UUID1}.pdf", f"{_UUID2}.docx"]
     )
     monkeypatch.setattr(gf, "generate_presigned_url", lambda bucket, key: f"https://signed/{key}")
+    # Access is allowed here; the denial paths are covered by the tests below.
+    monkeypatch.setattr(gf, "authorize_instructor", lambda conn, event, course_id, module_id=None: None)
+
+
+def _event(course_id="c1", module_id="m1"):
+    return {
+        "queryStringParameters": {"course_id": course_id, "module_id": module_id},
+        "requestContext": {"authorizer": {"email": "prof@ubc.ca"}},
+    }
 
 
 def _invoke(course_id="c1", module_id="m1"):
-    event = {"queryStringParameters": {"course_id": course_id, "module_id": module_id}}
-    resp = gf.lambda_handler(event, _CTX)
+    resp = gf.lambda_handler(_event(course_id, module_id), _CTX)
     assert resp["statusCode"] == 200
     return json.loads(resp["body"])["document_files"]
+
+
+def test_access_check_gets_the_requested_course_and_module(monkeypatch, patched):
+    seen = {}
+
+    def fake_authorize(conn, event, course_id, module_id=None):
+        seen.update(course_id=course_id, module_id=module_id, event=event)
+        return None
+
+    monkeypatch.setattr(gf, "authorize_instructor", fake_authorize)
+    _invoke("c9", "m9")
+    assert seen["course_id"] == "c9"
+    assert seen["module_id"] == "m9"
+    assert seen["event"]["requestContext"]["authorizer"]["email"] == "prof@ubc.ca"
+
+
+def test_denied_caller_gets_403_and_nothing_is_listed(monkeypatch, patched):
+    listed = []
+    monkeypatch.setattr(gf, "authorize_instructor", lambda *a, **k: 403)
+    monkeypatch.setattr(gf, "list_files_in_s3_prefix", lambda bucket, prefix: listed.append(prefix) or [])
+    resp = gf.lambda_handler(_event(), _CTX)
+    assert resp["statusCode"] == 403
+    assert listed == []
+
+
+def test_access_check_failure_returns_500_without_listing(monkeypatch, patched):
+    def boom(*a, **k):
+        raise RuntimeError("db down")
+
+    listed = []
+    monkeypatch.setattr(gf, "authorize_instructor", boom)
+    monkeypatch.setattr(gf, "list_files_in_s3_prefix", lambda bucket, prefix: listed.append(prefix) or [])
+    resp = gf.lambda_handler(_event(), _CTX)
+    assert resp["statusCode"] == 500
+    assert listed == []
 
 
 def test_response_keyed_by_human_filename_not_uuid(patched):

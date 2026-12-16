@@ -19,13 +19,19 @@ class MockWebSocket {
 }
 MockWebSocket.instances = []
 
+const getAuth = vi.fn()
+vi.mock("@/services/api", () => ({ getAuth: (...a) => getAuth(...a) }))
+
 import { useJobNotification } from "./useJobNotification"
+
+const decodeHeader = (url) => JSON.parse(atob(new URL(url).searchParams.get("header")))
 
 beforeEach(() => {
   MockWebSocket.instances = []
   vi.stubGlobal("WebSocket", MockWebSocket)
   vi.stubEnv("VITE_GRAPHQL_WS_URL", "https://abc.appsync-api.us-east-1.amazonaws.com/graphql")
-  vi.stubEnv("VITE_API_KEY", "test-key")
+  getAuth.mockReset()
+  getAuth.mockResolvedValue({ token: { toString: () => "id.jwt.token" } })
 })
 afterEach(() => {
   vi.unstubAllEnvs()
@@ -44,8 +50,9 @@ describe("useJobNotification", () => {
       })
     })
 
+    // The socket opens once the ID token has been fetched.
+    await waitFor(() => expect(MockWebSocket.instances).toHaveLength(1))
     const ws = MockWebSocket.instances.at(-1)
-    expect(ws).toBeTruthy()
     act(() => ws.onopen?.())
     // subscribed to OnNotify with the request id
     expect(ws.sent.some((s) => s.includes("OnNotify") && s.includes("req-1"))).toBe(true)
@@ -59,6 +66,49 @@ describe("useJobNotification", () => {
       })
     )
     expect(onNotify).toHaveBeenCalledWith("ready")
+  })
+
+  it("authorizes with the Cognito ID token, not an API key", async () => {
+    const { result } = renderHook(() => useJobNotification())
+    act(() => {
+      result.current.subscribe("req-1", { onNotify: vi.fn() }).catch(() => {})
+    })
+    await waitFor(() => expect(MockWebSocket.instances).toHaveLength(1))
+    const ws = MockWebSocket.instances[0]
+
+    expect(ws.url.startsWith("wss://abc.appsync-realtime-api.us-east-1.amazonaws.com/graphql?")).toBe(true)
+    expect(decodeHeader(ws.url)).toEqual({
+      host: "abc.appsync-api.us-east-1.amazonaws.com",
+      Authorization: "id.jwt.token",
+    })
+
+    act(() => ws.onopen?.())
+    const start = ws.sent.map((m) => JSON.parse(m)).find((m) => m.type === "start")
+    expect(start.payload.extensions.authorization.Authorization).toBe("id.jwt.token")
+    expect(ws.sent.join("")).not.toContain("API_KEY")
+  })
+
+  it("does not open a socket if closed while the token is being fetched", async () => {
+    let release
+    getAuth.mockReturnValue(new Promise((r) => (release = r)))
+    const { result } = renderHook(() => useJobNotification())
+
+    let pending
+    act(() => {
+      pending = result.current.subscribe("req-3", { onNotify: vi.fn() })
+    })
+    act(() => result.current.close())
+    release({ token: "id.jwt.token" })
+
+    await expect(pending).rejects.toThrow("cancelled")
+    expect(MockWebSocket.instances).toHaveLength(0)
+  })
+
+  it("rejects when the user has no session", async () => {
+    getAuth.mockRejectedValue(new Error("not signed in"))
+    const { result } = renderHook(() => useJobNotification())
+    await expect(result.current.subscribe("req-4", { onNotify: vi.fn() })).rejects.toThrow()
+    expect(MockWebSocket.instances).toHaveLength(0)
   })
 
   it("rejects when realtime is not configured", async () => {

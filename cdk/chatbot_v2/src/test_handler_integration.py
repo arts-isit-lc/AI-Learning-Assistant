@@ -102,6 +102,9 @@ def wire(monkeypatch):
     monkeypatch.setattr(main, "_persist_turn", ctl.persist_turn)
     monkeypatch.setattr(main, "_persist_session_state", ctl.persist_state)
     monkeypatch.setattr(main, "_get_db_connection", lambda: MagicMock())
+    # Access is allowed by default; the refusal paths have their own tests.
+    ctl.access = MagicMock(return_value=True)
+    monkeypatch.setattr(main, "_caller_owns_session", ctl.access)
     monkeypatch.setattr(main, "persist_message_to_rds", MagicMock())
     monkeypatch.setattr(main, "log_engagement", MagicMock())
     monkeypatch.setattr(
@@ -795,3 +798,183 @@ def test_warmup_ping_returns_before_any_io(monkeypatch):
         monkeypatch.setattr(main, name, _fail)
 
     assert main.handler({"warmup": True}, _Ctx()) == {"warmup": True}
+
+
+# ---------------------------------------------------------------------------
+# Authorization: the caller must be enrolled and own the session
+# ---------------------------------------------------------------------------
+
+
+class _PgError(Exception):
+    pass
+
+
+class _PgOperationalError(_PgError):
+    pass
+
+
+class _PgInterfaceError(_PgError):
+    pass
+
+
+def _real_pg_errors(monkeypatch):
+    # The psycopg2 stand-in used by these tests has no exception classes.
+    monkeypatch.setattr(main, "psycopg2", SimpleNamespace(
+        Error=_PgError, OperationalError=_PgOperationalError, InterfaceError=_PgInterfaceError,
+    ))
+
+
+def test_access_check_uses_the_authorizer_email_and_request_ids(wire):
+    resp = main.handler(_event(), _Ctx())
+    assert resp["statusCode"] == 200
+    wire.access.assert_called_once_with("student@ubc.ca", "c1", "m1", "s1")
+
+
+def test_refused_caller_gets_403_and_nothing_runs(wire, monkeypatch):
+    wire.access.return_value = False
+    stream_final = MagicMock()
+    monkeypatch.setattr(main, "_stream_final", stream_final)
+    load_state = MagicMock()
+    monkeypatch.setattr(main, "_load_session_state", load_state)
+
+    resp = main.handler(_event(), _Ctx())
+
+    assert resp["statusCode"] == 403
+    load_state.assert_not_called()       # no session state read
+    wire.stream.assert_not_called()      # no model call
+    wire.persist_turn.assert_not_called()  # nothing written into the session
+    wire.persist_state.assert_not_called()
+    stream_final.assert_not_called()     # nothing pushed to the session's stream
+
+
+def test_query_string_email_is_ignored(wire):
+    event = _event()
+    event["requestContext"] = {}
+    event["queryStringParameters"]["email"] = "student@ubc.ca"
+
+    resp = main.handler(event, _Ctx())
+
+    assert resp["statusCode"] == 401
+    wire.access.assert_not_called()
+    wire.stream.assert_not_called()
+
+
+def test_database_failure_during_access_check_fails_closed(wire, monkeypatch):
+    _real_pg_errors(monkeypatch)
+    wire.access.side_effect = _PgOperationalError("proxy unavailable")
+    stream_final = MagicMock()
+    monkeypatch.setattr(main, "_stream_final", stream_final)
+
+    resp = main.handler(_event(), _Ctx())
+
+    assert resp["statusCode"] == 503
+    wire.stream.assert_not_called()
+    stream_final.assert_called_once_with("s1", error=True)
+
+
+def test_access_check_time_is_in_the_latency_breakdown(wire, monkeypatch):
+    info = MagicMock(wraps=main.logger.info)
+    monkeypatch.setattr(main.logger, "info", info)
+
+    main.handler(_event(), _Ctx())
+
+    breakdowns = [c.kwargs["extra"] for c in info.call_args_list
+                  if c.kwargs.get("extra", {}).get("event") == "latency_breakdown"]
+    assert breakdowns and "access_check_ms" in breakdowns[0]
+
+
+# ---------------------------------------------------------------------------
+# _caller_owns_session: the query and its connection handling
+# ---------------------------------------------------------------------------
+
+_SID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+_MID = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+_CID = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+
+
+class _Cursor:
+    def __init__(self, conn):
+        self._conn = conn
+
+    def execute(self, sql, params):
+        self._conn.executed.append((sql, params))
+        if self._conn.fail_with:
+            raise self._conn.fail_with
+
+    def fetchone(self):
+        return self._conn.row
+
+    def close(self):
+        pass
+
+
+class _Conn:
+    def __init__(self, row=(1,), fail_with=None):
+        self.row = row
+        self.fail_with = fail_with
+        self.executed = []
+        self.rolled_back = False
+        self.closed = 0
+
+    def cursor(self):
+        return _Cursor(self)
+
+    def rollback(self):
+        self.rolled_back = True
+
+    def close(self):
+        self.closed = 1
+
+
+def test_owner_is_allowed_and_query_binds_ids_in_order(monkeypatch):
+    conn = _Conn(row=(1,))
+    monkeypatch.setattr(main, "_get_db_connection", lambda: conn)
+
+    assert main._caller_owns_session("student@ubc.ca", _CID, _MID, _SID) is True
+
+    sql, params = conn.executed[0]
+    assert params == (_SID, "student@ubc.ca", _MID, _CID, _CID)
+    assert "u.user_email = %s" in sql and "cm.status = 'active'" in sql
+
+
+def test_non_owner_is_refused(monkeypatch):
+    monkeypatch.setattr(main, "_get_db_connection", lambda: _Conn(row=None))
+    assert main._caller_owns_session("other@ubc.ca", _CID, _MID, _SID) is False
+
+
+def test_malformed_ids_or_missing_email_are_refused_without_querying(monkeypatch):
+    conn = _Conn()
+    monkeypatch.setattr(main, "_get_db_connection", lambda: conn)
+    assert main._caller_owns_session("", _CID, _MID, _SID) is False
+    assert main._caller_owns_session("s@ubc.ca", "c1", _MID, _SID) is False
+    assert main._caller_owns_session("s@ubc.ca", _CID, _MID, "x' OR 1=1 --") is False
+    assert conn.executed == []
+
+
+def test_dropped_connection_is_retried_once_on_a_fresh_one(monkeypatch):
+    _real_pg_errors(monkeypatch)
+    stale = _Conn(fail_with=_PgOperationalError("server closed the connection"))
+    fresh = _Conn(row=(1,))
+    conns = [stale, fresh]
+    monkeypatch.setattr(main, "_get_db_connection", lambda: conns.pop(0))
+    monkeypatch.setattr(main, "_db_connection", stale, raising=False)
+
+    assert main._caller_owns_session("student@ubc.ca", _CID, _MID, _SID) is True
+    assert stale.closed == 1
+    assert len(fresh.executed) == 1
+
+
+def test_persistent_connection_failure_propagates(monkeypatch):
+    _real_pg_errors(monkeypatch)
+    monkeypatch.setattr(main, "_get_db_connection", lambda: _Conn(fail_with=_PgOperationalError("down")))
+    with pytest.raises(_PgOperationalError):
+        main._caller_owns_session("student@ubc.ca", _CID, _MID, _SID)
+
+
+def test_other_query_errors_roll_back_and_propagate(monkeypatch):
+    _real_pg_errors(monkeypatch)
+    conn = _Conn(fail_with=_PgError("syntax"))
+    monkeypatch.setattr(main, "_get_db_connection", lambda: conn)
+    with pytest.raises(_PgError):
+        main._caller_owns_session("student@ubc.ca", _CID, _MID, _SID)
+    assert conn.rolled_back is True

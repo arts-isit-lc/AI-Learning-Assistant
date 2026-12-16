@@ -367,3 +367,32 @@ A `pip-audit` of the `requirements.txt` files was clean, but auditing `pip freez
 
 ### Still open
 - **CDK: 18 moderate, all in jest's `glob` / `minimatch`.** Two `glob` advisories cover every version up to 14.0.5, and jest pins `^13`. Clearing them needs `npm audit fix --force` (breaking) or forcing a new major of `glob` into the test runner. These are DoS and edge cases in file-pattern matching; jest only matches this repo's own test files, and none of it is deployed. Accepted.
+
+---
+
+## Authorization review — 2026-12-15
+
+**Correction to "Clean areas" (2026-08-06):** that audit counted AppSync as secure because it used `AuthorizationType.LAMBDA`. Its authorizer (`lambda/lib/appsync.js`) returned `isAuthorized: true` for every request. A manual review of per-request authorization found five gaps, all fixed in the same change. Decisions and trade-offs are in `CLAUDE_HISTORY.md` (2026-12-15, "authorization fixes").
+
+| # | Severity | Gap | Fix |
+|---|----------|-----|-----|
+| 1 | High | Six instructor routes served outside `instructorFunction.js` (chat-log export/download, file upload/list/delete, module S3 cleanup) didn't check that the caller teaches the course | Shared course-access rule: `accessControl.instructorHasCourseAccess` (Node) and the `instructorAccessLayer` (Python); identity from the authorizer only |
+| 2 | High | Users could change their email without verifying it, and the app identifies users (and syncs roles) by the email claim | `keepOriginal` for email; authorizers require `email_verified`; role sync skips unverified emails |
+| 3 | Medium | AppSync accepted any caller | Cognito ID-token authorizer for subscriptions; mutations IAM-only, signed with SigV4 |
+| 4 | Medium | The chatbot didn't check enrolment or session ownership | One ownership query per turn; 403 and no stream when refused; fails closed |
+| 5 | Medium | `update_module_score` trusted the browser's `llm_verdict` | Completion accepted only if the chatbot recorded `module_complete` in one of the caller's sessions |
+
+### Verification
+- **CDK:** `npm test` 55 suites / 532 tests; `tsc` clean.
+- **Python:** every Lambda test folder, chatbot_v2 (312), sqsTrigger (9) and multimodal_rag_v2 (1,184) pass.
+- **Frontend:** 117 files / 676 tests; lint 0 errors; build passes.
+- **Templates:** offline dev synth compared with HEAD; only the intended resources change.
+
+### Still open (Low)
+- `delete_session` has no ownership check (needs the session UUID).
+- `PUT module_file_references` accepts file ids from other courses.
+- Bearer tokens reach CloudWatch (student authorizer logs the event; `generatePreSignedURL` uses `log_event=True`).
+- Course access codes come from `Math.random()`.
+- The app client's `preventUserExistenceErrors` is off.
+- The undeployed `lambda/getPresignedURL` signs any key; it should be deleted.
+- AppSync subscriptions aren't filtered per session owner; they need a signed-in user and the session UUID.

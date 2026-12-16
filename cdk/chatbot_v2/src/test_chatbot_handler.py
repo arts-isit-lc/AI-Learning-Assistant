@@ -4,7 +4,7 @@ Validates:
 - Initial greeting uses module_concepts for retrieval query (not module name)
 - module_name is used as topic (not session_name)
 - generated_topics double-encoding is handled (json.loads twice if needed)
-- user_email is extracted from authorizer context
+- user_email is extracted from the authorizer context only
 - module_id is passed to retrieval function
 """
 
@@ -87,64 +87,41 @@ class TestLoadModuleConcepts:
 
 
 class TestEmailExtraction:
-    """User email is extracted from authorizer context or query params."""
+    """The caller's email comes only from the authorizer context (main._caller_email)."""
+
+    @staticmethod
+    def _caller_email(event):
+        sys.modules.setdefault("psycopg2", MagicMock())
+        import main
+
+        return main._caller_email(event)
 
     def test_email_from_authorizer_context(self) -> None:
         event = {
-            "queryStringParameters": {
-                "course_id": "c1",
-                "session_id": "s1",
-                "module_id": "m1",
-            },
-            "requestContext": {
-                "authorizer": {"email": "student@ubc.ca"}
-            },
+            "queryStringParameters": {"course_id": "c1", "session_id": "s1", "module_id": "m1"},
+            "requestContext": {"authorizer": {"email": "student@ubc.ca"}},
             "body": "{}",
         }
+        assert self._caller_email(event) == "student@ubc.ca"
 
-        request_context = event.get("requestContext", {})
-        authorizer_ctx = request_context.get("authorizer", {})
-        query_params = event.get("queryStringParameters", {})
-        user_email = authorizer_ctx.get("email", "") or query_params.get("email", "")
-
-        assert user_email == "student@ubc.ca"
-
-    def test_email_fallback_to_query_param(self) -> None:
+    def test_query_param_email_is_never_used(self) -> None:
+        # A query-string email would let a caller act as someone else.
         event = {
             "queryStringParameters": {
-                "course_id": "c1",
-                "session_id": "s1",
-                "module_id": "m1",
-                "email": "fallback@ubc.ca",
+                "course_id": "c1", "session_id": "s1", "module_id": "m1", "email": "victim@ubc.ca",
             },
             "requestContext": {},
             "body": "{}",
         }
-
-        request_context = event.get("requestContext", {})
-        authorizer_ctx = request_context.get("authorizer", {})
-        query_params = event.get("queryStringParameters", {})
-        user_email = authorizer_ctx.get("email", "") or query_params.get("email", "")
-
-        assert user_email == "fallback@ubc.ca"
+        assert self._caller_email(event) == ""
 
     def test_empty_email_when_neither_present(self) -> None:
         event = {
-            "queryStringParameters": {
-                "course_id": "c1",
-                "session_id": "s1",
-                "module_id": "m1",
-            },
+            "queryStringParameters": {"course_id": "c1", "session_id": "s1", "module_id": "m1"},
             "requestContext": {},
             "body": "{}",
         }
-
-        request_context = event.get("requestContext", {})
-        authorizer_ctx = request_context.get("authorizer", {})
-        query_params = event.get("queryStringParameters", {})
-        user_email = authorizer_ctx.get("email", "") or query_params.get("email", "")
-
-        assert user_email == ""
+        assert self._caller_email(event) == ""
 
 
 # ---------------------------------------------------------------------------

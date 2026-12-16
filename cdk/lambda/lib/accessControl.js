@@ -1,5 +1,5 @@
 /**
- * Access-control helpers for the student Lambda.
+ * Access-control helpers for the student and instructor Lambdas.
  *
  * These are pure with respect to the database: each takes the `sqlConn` tagged
  * template as its first argument and performs a single scoped SELECT. Keeping
@@ -61,4 +61,31 @@ async function verifyStudentOwnsSession(sqlConn, email, sessionId) {
   return result.length > 0;
 }
 
-module.exports = { verifyStudentAccess, verifyStudentOwnsSession };
+/**
+ * Verify the caller currently teaches the course: they hold an instructor
+ * enrolment AND an admin has not switched that enrolment's access off (OCELIA
+ * track B4 — Enrolments.access_enabled). `IS NOT FALSE` treats a legacy NULL as
+ * access-granted (the column is NOT NULL DEFAULT true, so this is only
+ * belt-and-suspenders).
+ *
+ * Single source of truth for instructor course access in the Node Lambdas
+ * (instructorFunction's central guard, sqsFunction's chat-log export). The
+ * Python instructor Lambdas apply the same rule via the instructor_access layer.
+ *
+ * @returns {Promise<boolean>} true if the caller may act on the course.
+ */
+async function instructorHasCourseAccess(sqlConn, email, courseId) {
+  const rows = await sqlConn`
+    SELECT 1
+    FROM "Enrolments" e
+    JOIN "Users" u ON u.user_id = e.user_id
+    WHERE u.user_email = ${email}
+      AND e.course_id = ${courseId}
+      AND e.enrolment_type = 'instructor'
+      AND e.access_enabled IS NOT FALSE
+    LIMIT 1;
+  `;
+  return rows.length > 0;
+}
+
+module.exports = { verifyStudentAccess, verifyStudentOwnsSession, instructorHasCourseAccess };

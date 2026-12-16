@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react"
 import { useQueryClient } from "@tanstack/react-query"
 import apiClient from "@/services/api"
+import { realtimeConnection } from "@/services/appsyncRealtime"
 import { queryKeys } from "@/services/queryKeys"
 import { titleCase } from "@/utils/formatters"
 
@@ -165,22 +166,11 @@ export function useChatStream({ courseId, moduleId }) {
       setActiveStreamSessionId(turnCtx.sessionId)
       const sessionId = turnCtx.sessionId
       try {
-        const tempUrl = import.meta.env.VITE_GRAPHQL_WS_URL
-        if (!tempUrl) return
+        // The realtime API authorizes with the user's Cognito ID token.
+        const connection = realtimeConnection(turnCtx.idToken)
+        if (!connection) return
 
-        const apiUrl = tempUrl.replace("https://", "wss://")
-        const urlObj = new URL(apiUrl)
-        const tmpObj = new URL(tempUrl)
-        urlObj.hostname = urlObj.hostname.replace("appsync-api", "appsync-realtime-api")
-
-        const header = {
-          host: tmpObj.hostname,
-          Authorization: `API_KEY=${import.meta.env.VITE_API_KEY}`,
-        }
-        const encodedHeader = btoa(JSON.stringify(header))
-        const wsUrl = `${urlObj.toString()}?header=${encodedHeader}&payload=e30=`
-
-        const ws = new WebSocket(wsUrl, "graphql-ws")
+        const ws = new WebSocket(connection.url, "graphql-ws")
         wsRef.current = ws
 
         ws.onopen = () => {
@@ -195,10 +185,7 @@ export function useChatStream({ courseId, moduleId }) {
                   variables: { session_id: sessionId },
                 }),
                 extensions: {
-                  authorization: {
-                    Authorization: `API_KEY=${import.meta.env.VITE_API_KEY}`,
-                    host: tmpObj.hostname,
-                  },
+                  authorization: connection.authorization,
                 },
               },
             })
@@ -249,10 +236,12 @@ export function useChatStream({ courseId, moduleId }) {
       setIsTyping(true)
 
       let email
+      let idToken
       try {
-        ;({ email } = await apiClient.getAuth())
+        ;({ email, token: idToken } = await apiClient.getAuth())
       } catch {
         email = undefined
+        idToken = undefined
       }
 
       if (messageContent && !skipOptimistic) {
@@ -271,6 +260,7 @@ export function useChatStream({ courseId, moduleId }) {
         messageContent,
         source,
         email,
+        idToken,
         courseId,
         moduleId,
       })
@@ -286,7 +276,16 @@ export function useChatStream({ courseId, moduleId }) {
           },
           messageContent ? { message_content: messageContent } : undefined
         )
-        .then((resp) => (resp.ok ? resp.json() : null))
+        .then((resp) => {
+          // Refused (not enrolled / not this student's session): the chatbot
+          // streams nothing in that case, so end the turn now instead of waiting
+          // for the watchdog.
+          if (resp.status === 401 || resp.status === 403) {
+            finalizeTurn({ error: true })
+            return null
+          }
+          return resp.ok ? resp.json() : null
+        })
         .then((data) => {
           if (data) finalizeTurn(data)
         })
