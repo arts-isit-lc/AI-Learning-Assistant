@@ -830,7 +830,9 @@ A full static review (the "AI Learning Assistant security audit" doc) found no c
 
 **Before deploying:**
 1. Run the two read-only queries in `docs/guides/securityGuide.md` §15.5 in dev and prod. Any address stored in two cases needs a manual merge first, or those users lose access after L9.
-2. Push the frontend and let Amplify finish, then `cdk deploy`.
+2. Push the frontend and let Amplify finish. Then deploy `AmplifyStack` alone first, then everything:
+   `npx cdk deploy AILA-AmplifyStack --exclusively -c environment=<env> --parameters AILA-AmplifyStack:githubRepoName=AI-Learning-Assistant`, then `npm run deploy` (or `deploy:prod`).
+   **Why:** the deployed AmplifyStack imports the identity pool's export (`VITE_IDENTITY_POOL_ID`). ApiGatewayStack deploys first and can't delete an export still in use; dev failed with "Cannot delete export … identitypool … in use by AILA-AmplifyStack" and rolled back. By then MultimodalRagStack had already updated, so dev ran the new chatbot and IR-bucket CORS (no PUT) against the old API stack until the second deploy: uploads failed in that window. No other export is affected; the new AmplifyStack imports only exports that already exist.
 3. In dev, check:
    - sign-in (triggers on `readwrite` and verify-full)
    - a chat turn
