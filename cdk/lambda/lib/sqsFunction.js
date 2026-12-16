@@ -1,6 +1,7 @@
 const { SQSClient, SendMessageCommand } = require("@aws-sdk/client-sqs");
 const { initializeConnection } = require("./lib.js");
 const { instructorHasCourseAccess } = require("./accessControl.js");
+const { normalizeEmail } = require("./emails.js");
 
 const sqsClient = new SQSClient({ region: process.env.AWS_REGION });
 const { SM_DB_CREDENTIALS, RDS_PROXY_ENDPOINT } = process.env;
@@ -29,7 +30,8 @@ const respond = (statusCode, body) => ({
  */
 exports.handler = async (event) => {
   try {
-    const callerEmail = event.requestContext?.authorizer?.email;
+    // Lower case, as stored (security review L9).
+    const callerEmail = normalizeEmail(event.requestContext?.authorizer?.email);
     if (!callerEmail) {
       return respond(401, { error: "Unauthorized" });
     }
@@ -42,7 +44,7 @@ exports.handler = async (event) => {
 
     // The body still carries instructor_email for older clients; it must be the
     // caller's own address.
-    if (instructor_email && instructor_email !== callerEmail) {
+    if (instructor_email && normalizeEmail(instructor_email) !== callerEmail) {
       return respond(403, { error: "Forbidden" });
     }
 

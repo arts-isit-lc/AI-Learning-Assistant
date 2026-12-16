@@ -22,6 +22,7 @@ const {
   computeRolesAfterDemotion,
 } = require("./roleHelpers.js");
 const { randomUUID } = require("crypto");
+const { oversizedField } = require("./inputLimits.js");
 const { S3Client, CopyObjectCommand } = require("@aws-sdk/client-s3");
 const {
   isAccessCodeConflict,
@@ -50,6 +51,7 @@ const COURSE_IDENTITY_CONFLICT_MSG =
   "A course with the same name, code, term, and section already exists.";
 
 exports.handler = async (event) => {
+  const startedAt = Date.now();
   const response = {
     statusCode: 200,
     headers: {
@@ -60,6 +62,23 @@ exports.handler = async (event) => {
     },
     body: "",
   };
+
+  // Emails compare in lower case (security review L9): the instructor emails
+  // admins type are stored and matched lower-case, like the authorizers' email.
+  const adminQuery = event.queryStringParameters || {};
+  for (const key of Object.keys(adminQuery)) {
+    if (/email$/i.test(key) && typeof adminQuery[key] === "string") {
+      adminQuery[key] = adminQuery[key].trim().toLowerCase();
+    }
+  }
+
+  // Security review L10: refuse oversized text before any route runs.
+  const oversized = oversizedField(event);
+  if (oversized) {
+    response.statusCode = 400;
+    response.body = JSON.stringify({ error: `${oversized} is too long` });
+    return response;
+  }
 
   // Initialize the database connection if not already initialized
   if (!sqlConnectionTableCreator) {
@@ -157,7 +176,6 @@ exports.handler = async (event) => {
               `;
 
             const enrolment_id = enrollment[0]?.enrolment_id;
-            console.log(enrolment_id);
 
             if (enrolment_id) {
               // Retrieve all module IDs for the course
@@ -170,7 +188,6 @@ exports.handler = async (event) => {
                       WHERE course_id = ${course_id}
                   );
                 `;
-              console.log(modulesResult);
 
               // Insert a record into Student_Modules for each module
               const studentModuleInsertions = modulesResult.map((module) => {
@@ -182,7 +199,6 @@ exports.handler = async (event) => {
 
               // Execute all insertions
               await Promise.all(studentModuleInsertions);
-              console.log(studentModuleInsertions);
             }
 
             response.body = JSON.stringify({
@@ -287,7 +303,6 @@ exports.handler = async (event) => {
               course_access_code
             );
 
-            console.log(newCourse);
             response.body = JSON.stringify(newCourse[0]);
           } catch (err) {
             // 23505 = unique_violation. The ux_courses_identity index (race
@@ -1021,9 +1036,17 @@ exports.handler = async (event) => {
     }
   } catch (error) {
     response.statusCode = 400;
-    console.log(error);
-    response.body = JSON.stringify(error.message);
+    // Never return the error's own text: it can name tables, columns or
+    // types (e.g. Postgres "invalid input syntax for type uuid").
+    console.error(error);
+    response.body = JSON.stringify({ error: "Bad request" });
   }
-  console.log(response);
+  // Log the outcome only. Response bodies carry chat transcripts, names,
+  // emails, access codes and presigned URLs, so they never reach the logs.
+  console.log(JSON.stringify({
+    route: `${event.httpMethod} ${event.resource}`,
+    statusCode: response.statusCode,
+    durationMs: Date.now() - startedAt,
+  }));
   return response;
 };

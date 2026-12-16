@@ -42,6 +42,8 @@ const { initializeConnection } = require("./lib.js");
 const { instructorHasCourseAccess: sharedInstructorHasCourseAccess } = require("./accessControl.js");
 const { validatePrompt } = require("./validatePrompt.js");
 const { generateModuleTopics } = require("./generateTopics.js");
+const { oversizedField } = require("./inputLimits.js");
+const { normalizeEmail, normalizeEmailParams } = require("./emails.js");
 const { S3Client, ListObjectsV2Command, DeleteObjectsCommand } = require("@aws-sdk/client-s3");
 const s3Client = new S3Client({ region: process.env.REGION });
 const DATA_INGESTION_BUCKET = process.env.DATA_INGESTION_BUCKET;
@@ -96,8 +98,13 @@ const INSTRUCTOR_COURSE_SCOPED_ROUTES = {
 };
 
 exports.handler = async (event) => {
+  const startedAt = Date.now();
   // OPT-1: Read email from authorizer context instead of calling Cognito AdminGetUser
-  const userEmailAttribute = event.requestContext.authorizer.email;
+  // Emails compare in lower case (security review L9): normalize the query
+  // string's email parameters and the authorizer's email before the identity
+  // guard below compares them.
+  normalizeEmailParams(event);
+  const userEmailAttribute = normalizeEmail(event.requestContext.authorizer.email);
 
   // Check for query string parameters
 
@@ -132,6 +139,14 @@ exports.handler = async (event) => {
     },
     body: "",
   };
+
+  // Security review L10: refuse oversized text before any route runs.
+  const oversized = oversizedField(event);
+  if (oversized) {
+    response.statusCode = 400;
+    response.body = JSON.stringify({ error: `${oversized} is too long` });
+    return response;
+  }
 
   // Initialize the database connection if not already initialized
   if (!sqlConnection) {
@@ -276,7 +291,7 @@ exports.handler = async (event) => {
         if (!allowed) {
           response.statusCode = 403;
           response.body = JSON.stringify({ error: "You do not teach this course" });
-          console.log(response);
+          console.log(JSON.stringify({ route: pathData, statusCode: 403, durationMs: Date.now() - startedAt }));
           return response;
         }
       }
@@ -2263,9 +2278,18 @@ exports.handler = async (event) => {
     }
   } catch (error) {
     response.statusCode = 400;
-    response.body = JSON.stringify(error.message);
+    // Never return the error's own text: it can name tables, columns or
+    // types (e.g. Postgres "invalid input syntax for type uuid").
+    console.error(error);
+    response.body = JSON.stringify({ error: "Bad request" });
   }
-  console.log(response);
+  // Log the outcome only. Response bodies carry chat transcripts, names,
+  // emails, access codes and presigned URLs, so they never reach the logs.
+  console.log(JSON.stringify({
+    route: `${event.httpMethod} ${event.resource}`,
+    statusCode: response.statusCode,
+    durationMs: Date.now() - startedAt,
+  }));
 
   return response;
 };

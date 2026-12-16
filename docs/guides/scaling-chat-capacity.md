@@ -188,18 +188,21 @@ This measures the whole chat path. Bedrock costs about $0.02 per turn, so a 45-m
 
 - Create a test course with one module that has ingested material.
 - Create 20–50 test student accounts through the normal sign-up flow and enrol them in the course. Use as many accounts as practical. Sharing one account across many virtual users causes write contention on that student's rows, which real usage wouldn't have.
-- Get Cognito ID tokens. The app client allows `USER_PASSWORD_AUTH`. Tokens last 1 hour, so keep each run under that. Keep `test-users.csv` and `users.json` out of git.
+- Get Cognito ID tokens with `ADMIN_USER_PASSWORD_AUTH`. It needs AWS credentials allowed `cognito-idp:AdminInitiateAuth` on the pool. The app client no longer allows `USER_PASSWORD_AUTH` (security review L5, December 2026). Find the pool and client ids with `aws cognito-idp list-user-pools --max-results 20` and `aws cognito-idp list-user-pool-clients --user-pool-id <pool>`. Tokens last 1 hour, so keep each run under that. Keep `test-users.csv` and `users.json` out of git.
 
   ```bash
-  CLIENT_ID=<dev Cognito app client id>   # aws cognito-idp list-user-pool-clients --user-pool-id <pool>
+  POOL_ID=<dev Cognito user pool id>
+  CLIENT_ID=<dev Cognito app client id>
   echo '[]' > users.json
   while IFS=, read -r email pw; do
-    tok=$(aws cognito-idp initiate-auth --auth-flow USER_PASSWORD_AUTH --client-id "$CLIENT_ID" \
+    tok=$(aws cognito-idp admin-initiate-auth --user-pool-id "$POOL_ID" --client-id "$CLIENT_ID" \
+      --auth-flow ADMIN_USER_PASSWORD_AUTH \
       --auth-parameters USERNAME="$email",PASSWORD="$pw" \
       --query AuthenticationResult.IdToken --output text)
     jq --arg e "$email" --arg t "$tok" '. += [{email:$e, token:$t}]' users.json > u.tmp && mv u.tmp users.json
   done < test-users.csv
   ```
+- The chatbot allows each user 100 turns an hour (`CHAT_TURNS_PER_HOUR` on the chatbot function, security review M3). At one message a minute, each virtual user sends 60 an hour, so an account shared by two or more virtual users hits the limit. Give each virtual user its own account, or raise `CHAT_TURNS_PER_HOUR` in dev for the run (a CDK change and deploy) and set it back after. Refused turns return 429 and count toward the `Chat-RateLimit` alarm.
 
 **Script** (`chat-load.js`). Each virtual user creates one session, then sends a message about once a minute. That's the same request sequence the frontend uses (`create_session`, then `POST student/chatbot-v2`). The streamed output over AppSync is still produced, but k6 doesn't subscribe to it.
 

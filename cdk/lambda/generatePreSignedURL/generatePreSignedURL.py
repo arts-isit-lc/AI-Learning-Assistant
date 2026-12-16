@@ -1,5 +1,7 @@
 import os
+import re
 import json
+import uuid
 import boto3
 import psycopg2
 from botocore.config import Config
@@ -19,6 +21,33 @@ s3 = boto3.client(
     ),
 )
 logger = Logger(service="generate-presigned-url")
+
+# Security review L4. A presigned PUT can't limit size, so uploads are presigned
+# POSTs whose policy caps the body at the ingestion pipeline's own limit
+# (multimodal_rag_v2/ingestion/exceptions.py FileSizeExceededError.MAX_SIZE_MB).
+MAX_UPLOAD_BYTES = 200 * 1024 * 1024
+UPLOAD_URL_SECONDS = 300
+# The display name is stored and shown, never used in the key. Same limit as
+# lambda/lib/inputLimits.js FILE_NAME_MAX.
+MAX_FILE_NAME_CHARS = 255
+_CONTROL_CHARACTERS = re.compile(r"[\x00-\x1f\x7f]")
+
+
+# Security review L11: verify the RDS Proxy's certificate and host name, not just
+# encrypt. The proxy presents an ACM certificate that chains to Amazon Trust
+# Services roots, which this system bundle (Amazon Linux 2023 Lambda image)
+# includes.
+RDS_PROXY_CA_BUNDLE = "/etc/pki/tls/certs/ca-bundle.crt"
+
+
+def _canonical_id(value):
+    """The lower-case canonical UUID, or None. Keys are built from this form so
+    an id written differently (upper case, braces, urn:uuid:) can't yield a
+    second key for the same module."""
+    try:
+        return str(uuid.UUID(str(value)))
+    except (ValueError, TypeError, AttributeError):
+        return None
 
 # Cached DB resources
 secrets_manager_client = boto3.client("secretsmanager")
@@ -45,7 +74,8 @@ def connect_to_db():
                 'password': secret["password"],
                 'host': RDS_PROXY_ENDPOINT,
                 'port': secret["port"],
-                'sslmode': 'require'
+                'sslmode': 'verify-full',
+                'sslrootcert': RDS_PROXY_CA_BUNDLE,
             }
             connection_string = " ".join([f"{key}={value}" for key, value in connection_params.items()])
             connection = psycopg2.connect(connection_string)
@@ -140,6 +170,12 @@ def lambda_handler(event, context):
             'body': json.dumps('Missing required parameter: file_name')
         }
 
+    if len(file_name) > MAX_FILE_NAME_CHARS or _CONTROL_CHARACTERS.search(file_name):
+        return {
+            'statusCode': 400,
+            'body': json.dumps('Invalid file_name')
+        }
+
     # Allowed file types for documents with their corresponding MIME types
     allowed_document_types = {
         "pdf": "application/pdf",
@@ -202,44 +238,55 @@ def lambda_handler(event, context):
         "file_name": file_name,
     })
 
+    # authorize_instructor accepted both ids as UUIDs; build the key from their
+    # canonical form.
+    course_key = _canonical_id(course_id)
+    module_key = _canonical_id(module_id)
+    if not (course_key and module_key):
+        return {
+            'statusCode': 400,
+            'body': json.dumps('Invalid course_id or module_id')
+        }
+
+    # The S3 key is courses/{course_id}/{module_id}/{file_id}.{file_type}. The
+    # canonical UUID file_id propagates unchanged through ingestion -> IR ->
+    # enrichment -> retrieval_units and matches
+    # Module_File_References.referenced_file_id. Without a file_id there is no
+    # upload: the old fallback keyed the object by the caller's file_name.
     try:
-        # Upsert file record in DB to get file_id (graceful degradation if DB not configured)
-        file_id = None
-        if DB_SECRET_NAME and RDS_PROXY_ENDPOINT:
-            try:
-                file_id = upsert_file_record(module_id, file_name, file_type)
-                logger.info("File record upserted", extra={"file_id": file_id})
-            except Exception:
-                logger.exception("DB upsert failed, continuing without file_id")
+        file_id = upsert_file_record(module_id, file_name, file_type)
+        logger.info("File record upserted", extra={"file_id": file_id})
+    except Exception:
+        logger.exception("DB upsert failed; no upload URL issued")
+        return {
+            'statusCode': 500,
+            'body': json.dumps('Internal server error')
+        }
 
-        # V2 key format: courses/{course_id}/{module_id}/{file_id}.{file_type}
-        # The canonical UUID file_id is the object identifier, so it propagates
-        # unchanged through ingestion -> IR -> enrichment -> retrieval_units and
-        # matches Module_File_References.referenced_file_id for cross-module scope.
-        # Fall back to the filename only if the DB upsert could not produce a file_id.
-        if file_id:
-            key = f"courses/{course_id}/{module_id}/{file_id}.{file_type}"
-            try:
-                update_file_record_filepath(file_id, key)
-            except Exception:
-                logger.exception("Failed to persist filepath, continuing")
-        else:
-            key = f"courses/{course_id}/{module_id}/{file_name}.{file_type}"
+    key = f"courses/{course_key}/{module_key}/{file_id}.{file_type}"
+    try:
+        update_file_record_filepath(file_id, key)
+    except Exception:
+        logger.exception("Failed to persist filepath, continuing")
 
-        presigned_url = s3.generate_presigned_url(
-            ClientMethod="put_object",
-            Params={
-                "Bucket": BUCKET,
-                "Key": key,
-                "ContentType": content_type,
-            },
-            ExpiresIn=300,
-            HttpMethod="PUT",
+    try:
+        upload = s3.generate_presigned_post(
+            Bucket=BUCKET,
+            Key=key,
+            Fields={"Content-Type": content_type},
+            Conditions=[
+                {"Content-Type": content_type},
+                ["content-length-range", 1, MAX_UPLOAD_BYTES],
+            ],
+            ExpiresIn=UPLOAD_URL_SECONDS,
         )
 
-        response_body = {"presignedurl": presigned_url, "content_type": content_type}
-        if file_id:
-            response_body["file_id"] = file_id
+        response_body = {
+            "upload": {"url": upload["url"], "fields": upload["fields"]},
+            "content_type": content_type,
+            "file_id": file_id,
+            "max_bytes": MAX_UPLOAD_BYTES,
+        }
 
         return {
             "statusCode": 200,

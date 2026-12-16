@@ -761,3 +761,84 @@ Fixes for the findings of a follow-up security review.
 **Verification:** math engine 279 tests (65 new, including the reported payload through the handler, compute without the validator, and compare); the reported payload now returns `validation_failed` / `parse_failed`. sqsTrigger 16, getFilesFunction 13. CDK 60 suites / 590 tests (the new module-route tests fail against the old `instructorFunction.js`); `tsc` clean. Frontend 117 files / 680 tests, lint 0 errors, build OK. Offline dev synth against `HEAD` (clean copies, no ignored files): Amplify `CustomHeaders`, the `lambda/lib` functions (shared asset), the three authorizers, GetFilesFunction, SQSTrigger and math compute change; DBFlowStack doesn't.
 
 **After deploying to dev, check the headers:** `curl -sSI https://ocelia-dev.arts.ubc.ca/index.html`, `/login/` and one `/assets/*.js`. Expect the security headers on all three, `no-cache` still on index.html and `immutable` still on the asset. The Python tests ran in a uv-made Python 3.12 venv; `cdk/.venv` points at a removed Python 3.13.
+
+## 2026-12-16 — Decision: fixes from the December security audit (M1–M5, L1–L11)
+
+A full static review (the "AI Learning Assistant security audit" doc) found no critical or high issues, 6 medium and 11 low. All except M6 (MFA, still open) are fixed in code. Phases are independent; each was tested on its own.
+
+**Phase 1, no change for legitimate users**
+- **M4:** the student, instructor and admin Lambdas logged every response body (chat transcripts, names, emails, access codes, presigned URLs). They now log route, status and duration only. `security-guardrails.test.ts` fails if response or result dumps return (checked against the old files).
+- **L1:** post-confirmation assigns only `student` or `instructor`; a stale `admin` row is never copied into Cognito. On a password-reset confirmation it adds a group only if the account has none (the old self-heal, without putting admins in `student`).
+- **L2:** `MarkdownMessage` never renders images from model output (alt text stays). Course files reach the model, so a planted instruction could make it emit an image URL carrying the student's messages.
+- **L3:** the three authorizer invoke permissions now have `sourceArn` = this API's `authorizers/*`. Removed: the notification Lambda's grant to the Lambda service principal and the messages queue's resource policy (both left from V1; senders use their own roles).
+- **L6:** catch-all errors return `{"error":"Bad request"}`, not the error's text (Postgres messages named types and columns).
+- **L8:** chat-log exports expire after 30 days (decision: instructors can re-export any time); the worker deletes its `/tmp` CSV.
+- **L10:** `lambda/lib/inputLimits.js` refuses oversized text before any route (names 200, file names 255, prompts 10,000, other query values 500, key_topics 50 × 200). The admin Lambda ships its own copy; a test fails if the two drift. The chatbot caps messages at 4,000 and session names at 200. All above the UI's own caps.
+- **L5 (part):** removed the dead `/instructor/events_notify` route, `CUSTOM_AUTH`, the chatbot's DynamoDB `CreateTable/ListTables/DescribeTable`, browser CORS on the two legacy buckets, and the `/style-guide` and `/gallery` routes from production builds (`import.meta.env.DEV`; e2e runs on the dev server).
+
+**Phase 2, access and privilege**
+- **M1:** an Inactive course (`course_student_access = FALSE`) now cuts its students off. One condition everywhere: `c.course_student_access = TRUE OR (e.enrolment_type = 'instructor' AND e.access_enabled IS NOT FALSE)`. It's in `verifyStudentAccess`, `verifyStudentOwnsSession`, the new `studentCanUseCourse` (central guard for the 8 course-scoped student routes), the chatbot's `_SESSION_ACCESS_SQL` and deleteLastMessage. **Why the instructor exception:** instructors preview the student view while a course is Inactive. Before, Inactive only hid the course from the list and blocked new enrolments.
+- **M5:** the upload-URL Lambda and orphan cleanup used the RDS **master** secret; the admin Lambda and both Cognito triggers used the table creator (CREATE on the schema). All five now use `secretPathUser` (`readwrite`, DML only), with IAM narrowed to match. They only touch initializer-created tables, which `readwrite` covers; the legacy `langchain_*` cleanup already tolerates errors. The master secret is now the initializer's alone.
+
+**Phase 3, chatbot integrity and cost**
+- **M2:**
+  - The evaluator prompt fences the answer in `<student_answer>` and says it's untrusted. Any tag in the text that would close the fence is neutralized.
+  - A turn whose **input** the guardrail blocks now restores the state from before grading (`copy.deepcopy` before Step 4) and doesn't count as an interaction. Output blocks still count, as before (the completion-latch fix).
+  - The topic-name substring rule now counts only on turns the evaluator scored correct or partial (decision; spec `module-completion-evidence` §2.2 would remove it entirely). Before, ~5 messages pasting the topic list, or an injected instruction, reached completion.
+- **M3:**
+  - New `chatRateLimitTable`: one item per user (Cognito sub) per clock hour, TTL `expires_at`, conditional `ADD`. The chatbot role may only `UpdateItem` on it.
+  - `CHAT_TURNS_PER_HOUR=100`, checked after the access check and before any model call. Over the limit returns 429 plus `Retry-After`, and the chat shows when the student can continue.
+  - The limiter fails **open** on DynamoDB errors: it's a cost control, not an access control.
+  - `chatbotReservedConcurrency` in the sizing profile: prod 200 (≈1,300 turns/min, above the Sonnet ceiling), dev none (its account limit is unknown).
+  - Alarm `AILA-<env>-Chat-RateLimit` (≥10 refusals in 5 min → Critical). A threshold on refusals needs no tuning, unlike a spend threshold.
+  - **Load tests** must give each virtual user its own account or raise the limit (guide updated).
+
+**Phase 4, uploads (L4)**
+- Uploads are a presigned **POST** with `content-length-range` 1..200 MB (the ingestion limit) and a pinned Content-Type. The response carries `upload: {url, fields}` and no longer `presignedurl`.
+- The key uses canonical UUIDs. The file-name fallback key is gone: no file row means no URL (500). File names longer than 255 characters or containing control characters get a 400.
+- IR bucket CORS is GET/HEAD/POST (PUT removed).
+- The SPA hook checks the size first and handles both response shapes, so **deploy the frontend first**. A browser still on the old SPA after the backend deploys fails uploads until it reloads.
+
+**Phase 5, deployed separately**
+- **L11:** all 19 Python proxy connections use `sslmode=verify-full sslrootcert=/etc/pki/tls/certs/ca-bundle.crt`, and Node uses `ssl: 'verify-full'`.
+  - The bundle path and its Amazon Root CA 1–4 were checked in the pinned base image. Node 24's built-in store has the same roots.
+  - AWS documents ACM certificates for RDS Proxy and Amazon Trust Services roots for verifying modes. It doesn't confirm hostname matching on the default endpoint: **test in dev**.
+  - The initializer connects straight to the instance (RDS CA, not in the bundle) and stays on `require`.
+- **L9:** emails compare in lower case.
+  - The four authorizers pass a lower-cased email.
+  - Student, instructor and admin Lambdas lower-case every `*email` query parameter before the identity guard (`lambda/lib/emails.js`). sqsFunction, the Python access layer, getChatLogs, deleteLastMessage and the chatbot lower-case too.
+  - The initializer lower-cases stored addresses, skipping any that would collide, and logs counts only. `chatlogs_notifications` follows through its ON UPDATE CASCADE foreign key. It also adds index `idx_users_email_lower`.
+  - **Why the triggers match case-insensitively:** DBFlowStack deploys after ApiGatewayStack, so for a few minutes stored mixed-case rows aren't migrated yet. Without case-insensitive matching, adjustUserRoles would self-heal a duplicate lower-case row and strand that user's enrolments. Both triggers therefore use `lower(user_email)` and never insert an address that exists in another case.
+  - During that window, request Lambdas return "not found" for users whose stored email is mixed case.
+  - The pool stays case-sensitive: `signInCaseSensitive` can't change in place.
+- **L5 (rest):**
+  - Deleted the identity pool, its role attachment and the four group roles (student, instructor, admin, techadmin). The groups lose `RoleArn`; `VITE_IDENTITY_POOL_ID` left the Cognito secret and Amplify.
+  - The app client now allows SRP plus `ADMIN_USER_PASSWORD_AUTH` (IAM-gated) instead of `USER_PASSWORD_AUTH`. The load-test guide now uses `admin-initiate-auth`.
+  - Security Hub Cognito.2 becomes not applicable.
+- **L7:**
+  - The `params-only` validator's keys ended in a stray quote, so API Gateway validated nothing. Fixed.
+  - Every declared required query parameter was checked against what the SPA sends and what each Lambda requires. Five were required in the spec but not in code: `module_name` on four file routes, and `llm_verdict`. They're now optional, so the validator only refuses requests the Lambdas already refuse.
+  - **API CORS stays `*` (accepted):** bearer tokens, not cookies; restricting would mean VTL in 78 mock preflights.
+
+**Verification:**
+- Python: chatbot 347 (30 new); sqsTrigger 19; the 8 zip Lambdas with tests 90; initializer 56.
+- multimodal_rag_v2 1,184; math 279.
+- Frontend: 118 files / 690 tests; lint 0 errors (23 warnings, unchanged); build OK, and the dev pages are absent from it.
+- CDK: 65 suites / 686 tests (6 new suites); `tsc` clean.
+- Offline dev synth of a clean copy against `HEAD` changes only the intended resources. DatabaseStack, VpcStack and math compute are unchanged. DBFlowStack's initializer changes, so it **re-runs** and migrates emails.
+- Prod synth: chatbot `ReservedConcurrentExecutions` 200.
+
+**Before deploying:**
+1. Run the two read-only queries in `docs/guides/securityGuide.md` §15.5 in dev and prod. Any address stored in two cases needs a manual merge first, or those users lose access after L9.
+2. Push the frontend and let Amplify finish, then `cdk deploy`.
+3. In dev, check:
+   - sign-in (triggers on `readwrite` and verify-full)
+   - a chat turn
+   - a file upload and its processing
+   - a chat-log export
+   - an admin elevate
+   - Lambda logs for certificate or hostname errors
+   - the initializer log line `Lower-cased N user email(s)`
+   - an Inactive course refusing a student while its instructor can still preview
+
+**Still open:** M6 (MFA, a policy decision), I1–I4 in the audit doc.

@@ -40,7 +40,7 @@ vi.mock("@/services/api", () => ({
   },
 }))
 
-import { useChatStream } from "./useChatStream"
+import { useChatStream, rateLimitMessage } from "./useChatStream"
 
 function makeWrapper() {
   const client = new QueryClient()
@@ -101,6 +101,39 @@ describe("useChatStream", () => {
     await waitFor(() => expect(result.current.retryError).toMatchObject({ sessionId: "s1", messageContent: "hi" }))
     expect(result.current.isTyping).toBe(false)
     postRaw.mockReset()
+  })
+
+  it("tells the student when they can continue after the hourly limit (429)", async () => {
+    postRaw.mockImplementation(async (path) =>
+      path === "student/chatbot-v2"
+        ? { ok: false, status: 429, json: async () => ({ error: "rate_limited", retry_after_seconds: 600 }) }
+        : { ok: true }
+    )
+    const { Wrapper } = makeWrapper()
+    const { result } = renderHook(() => useChatStream({ courseId: "c1", moduleId: "m1" }), {
+      wrapper: Wrapper,
+    })
+
+    await act(async () => {
+      await result.current.runTurn({ session, messageContent: "hi" })
+    })
+
+    await waitFor(() =>
+      expect(result.current.retryError).toMatchObject({
+        sessionId: "s1",
+        message: "You've sent a lot of messages this hour. You can continue in about 10 minutes.",
+      })
+    )
+    expect(result.current.isTyping).toBe(false)
+    postRaw.mockReset()
+  })
+
+  it.each([
+    [600, "in about 10 minutes"],
+    [30, "in about 1 minute"],
+    [undefined, "later"],
+  ])("rateLimitMessage(%s) says %s", (seconds, phrase) => {
+    expect(rateLimitMessage(seconds)).toContain(phrase)
   })
 
   it("streams a turn and writes the final message into the messages cache", async () => {

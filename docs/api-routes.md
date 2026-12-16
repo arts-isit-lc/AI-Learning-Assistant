@@ -88,12 +88,11 @@ All routes are served via API Gateway (WAF-protected) with Cognito authorization
 |--------|------|--------|---------|
 | POST | `/student/chatbot-v2` | `chatbotV2Function` (MultimodalRagStack) | Structured learning chatbot — evaluates, generates, streams |
 | DELETE | `/student/delete_last_message` | `deleteLastMessage` (zip) | Delete most recent message pair |
-| POST | `/instructor/generate_presigned_url` | `generatePreSignedURL` (zip, Python) | S3 upload URL for file uploads |
+| GET | `/instructor/generate_presigned_url` | `generatePreSignedURL` (zip, Python) | Presigned S3 POST form for a file upload (200 MB cap) |
 | GET | `/instructor/get_all_files` | `getFilesFunction` (zip) | List all files across modules |
 | DELETE | `/instructor/delete_file` | `deleteFileFunction` (zip) | Delete file from S3 + RDS |
 | DELETE | `/instructor/delete_module_s3` | `deleteFileFunction` (zip) | Delete module files from S3 |
 | POST | `/instructor/fetch_chatlogs` | SQS → `sqsTrigger` (Docker) | Export chat logs (async via SQS) |
-| POST | `/instructor/events_notify` | `notificationFunction` (zip) | Send AppSync notification |
 | GET | `/instructor/course_messages` | `notificationFunction` (zip) | Get course-wide message stats |
 
 ## WebSocket (AppSync GraphQL)

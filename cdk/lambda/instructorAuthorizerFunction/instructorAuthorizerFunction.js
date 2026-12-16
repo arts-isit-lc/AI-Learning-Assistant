@@ -20,7 +20,9 @@ function allowResponse(payload, methodArn) {
         { Action: "execute-api:Invoke", Effect: "Allow", Resource: resource },
       ],
     },
-    context: { userId: payload.sub, email: payload.email },
+    // Emails are compared in lower case everywhere (security review L9): the
+    // token keeps whatever case the user typed at sign-up.
+    context: { userId: payload.sub, email: String(payload.email || "").trim().toLowerCase() },
   };
 }
 

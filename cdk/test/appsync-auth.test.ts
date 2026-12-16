@@ -73,6 +73,14 @@ describe("AppSync authorizer handler", () => {
     });
   });
 
+  it("passes the email on in lower case (security review L9)", async () => {
+    mockVerify.mockResolvedValue({ sub: "s", email: "Student@UBC.ca", email_verified: true, exp: nowSec() + 600 });
+
+    const resp = await loadHandler()({ authorizationToken: "id.token.jwt" });
+
+    expect(resp.resolverContext).toEqual({ userId: "s", email: "student@ubc.ca" });
+  });
+
   it("never caches past the token's expiry", async () => {
     mockVerify.mockResolvedValue({ sub: "s", email: "e@ubc.ca", email_verified: true, exp: nowSec() + 42 });
 

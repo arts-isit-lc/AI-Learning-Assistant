@@ -14,6 +14,7 @@ import { DatabaseStack } from "./database-stack";
 import { VpcStack } from "./vpc-stack";
 import { resolveAllowedOrigins } from "./constants/cors";
 import { addDailyWarmup } from "./warmup";
+import { sizingFor } from "./constants/sizing";
 import {
   SONNET_45,
   HAIKU_45,
@@ -104,12 +105,15 @@ export class MultimodalRagStack extends cdk.Stack {
       removalPolicy: cdk.RemovalPolicy.RETAIN,
       versioned: false,
       enforceSSL: true,
+      // Browsers download with presigned GETs and upload with presigned
+      // POSTs, whose policy caps the size (security review L4). No PUT: the
+      // backend no longer issues PUT upload URLs.
       cors: [
         {
           allowedHeaders: ["*"],
           allowedMethods: [
             s3.HttpMethods.GET,
-            s3.HttpMethods.PUT,
+            s3.HttpMethods.POST,
             s3.HttpMethods.HEAD,
           ],
           allowedOrigins: allowedOrigins,
@@ -725,6 +729,18 @@ export class MultimodalRagStack extends cdk.Stack {
       removalPolicy: cdk.RemovalPolicy.DESTROY,
     });
 
+    // ─── DynamoDB: chat turns per user per hour (security review M3) ──────────
+    // One item per user per clock hour (chatbot_v2/src/rate_limit.py). Items
+    // expire through TTL, so the table stays a few hundred items at most.
+    const chatRateLimitTable = new dynamodb.Table(this, `${id}-chatRateLimitTable`, {
+      tableName: `${id}-chatRateLimitTable`,
+      partitionKey: { name: "pk", type: dynamodb.AttributeType.STRING },
+      billingMode: dynamodb.BillingMode.PAY_PER_REQUEST,
+      timeToLiveAttribute: "expires_at",
+      deletionProtection: true, // Security Hub DynamoDB.6
+      removalPolicy: cdk.RemovalPolicy.DESTROY,
+    });
+
     // ─── IAM Role: Chatbot V2 Lambda ──────────────────────────────────────────
     // ─── SQS: RDS Projection Queue (#8 — async UI-history projection) ─────────
     // chatbotV2 enqueues here when ASYNC_RDS_PROJECTION is on; a dedicated
@@ -791,6 +807,12 @@ export class MultimodalRagStack extends cdk.Stack {
               ],
               resources: [this.sessionStateTable.tableArn],
             }),
+            // DynamoDB — per-user turn counter (conditional increment only)
+            new iam.PolicyStatement({
+              effect: iam.Effect.ALLOW,
+              actions: ["dynamodb:UpdateItem"],
+              resources: [chatRateLimitTable.tableArn],
+            }),
             // DynamoDB data ops — Chat_History_Table (read + write)
             new iam.PolicyStatement({
               effect: iam.Effect.ALLOW,
@@ -804,18 +826,9 @@ export class MultimodalRagStack extends cdk.Stack {
                 `arn:aws:dynamodb:${this.region}:${this.account}:table/DynamoDB-Conversation-Table`,
               ],
             }),
-            // DynamoDB management (ListTables, CreateTable, DescribeTable)
-            new iam.PolicyStatement({
-              effect: iam.Effect.ALLOW,
-              actions: [
-                "dynamodb:ListTables",
-                "dynamodb:CreateTable",
-                "dynamodb:DescribeTable",
-              ],
-              resources: [
-                `arn:aws:dynamodb:${this.region}:${this.account}:table/*`,
-              ],
-            }),
+            // No DynamoDB management actions: the conversation table is managed
+            // by CloudFormation and the code never creates or lists tables
+            // (security review L5).
             // Secrets Manager — DB secret (specific ARN)
             new iam.PolicyStatement({
               effect: iam.Effect.ALLOW,
@@ -918,6 +931,9 @@ export class MultimodalRagStack extends cdk.Stack {
         tracing: lambda.Tracing.ACTIVE,
         logGroup: makeLogGroup(`${id}-chatbotV2Function`),
         functionName: `${id}-chatbotV2Function`,
+        // Security review M3: cap the chatbot's share of account concurrency
+        // (prod only; see EnvironmentSizing.chatbotReservedConcurrency).
+        reservedConcurrentExecutions: sizingFor(environment).chatbotReservedConcurrency,
         role: chatbotV2Role,
         vpc: vpc.vpc,
         environment: {
@@ -926,6 +942,9 @@ export class MultimodalRagStack extends cdk.Stack {
           MATH_COMPUTE_FUNCTION_ARN: mathComputeFunction.functionArn,
           ENABLE_CROSS_MODULE_REFERENCING: "true", // runtime kill switch; set "false" to revert to module_id-only scoping
           SESSION_STATE_TABLE: this.sessionStateTable.tableName,
+          // Per-user chat turn limit (security review M3).
+          CHAT_RATE_LIMIT_TABLE: chatRateLimitTable.tableName,
+          CHAT_TURNS_PER_HOUR: "100",
           CHAT_HISTORY_TABLE: "DynamoDB-Conversation-Table", // TODO: pass from ApiGatewayStack or use env var pattern
           DB_SECRET_ARN: db.secretPathUser.secretArn,
           DB_PROXY_ENDPOINT: db.rdsProxyEndpoint,

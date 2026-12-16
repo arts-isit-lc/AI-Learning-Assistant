@@ -537,3 +537,50 @@ class TestModuleFilesProcessingError:
 
     def test_backfilled_on_existing_databases(self):
         assert 'ALTER TABLE "Module_Files" ADD COLUMN IF NOT EXISTS "processing_error" text;' in _source()
+
+
+class TestLowercaseEmails:
+    """Security review L9: stored emails are lower-cased, collisions left alone."""
+
+    def test_migration_runs_after_the_schema(self):
+        src = _source()
+        call = "\n        _lowercase_user_emails(cursor)\n        connection.commit()"
+        assert src.index("cursor.execute(sqlTableCreation)") < src.index(call)
+
+    def test_update_skips_addresses_that_would_collide(self):
+        sql = " ".join(initializer._LOWERCASE_USER_EMAILS_SQL.split())
+        assert 'UPDATE "Users" u SET user_email = lower(btrim(u.user_email))' in sql
+        assert "WHERE u.user_email <> lower(btrim(u.user_email))" in sql
+        assert "lower(btrim(d.user_email)) = lower(btrim(u.user_email)) ) = 1" in sql
+
+    def test_lower_case_lookup_index_present(self):
+        assert 'CREATE INDEX IF NOT EXISTS idx_users_email_lower\n            ON "Users" (lower(user_email));' in _source()
+
+    def test_reports_counts_but_never_addresses(self, capsys):
+        class Cursor:
+            rowcount = 3
+
+            def __init__(self):
+                self.statements = []
+
+            def execute(self, sql, params=None):
+                self.statements.append(sql)
+
+            def fetchone(self):
+                return (1,)
+
+        cursor = Cursor()
+        initializer._lowercase_user_emails(cursor)
+
+        assert cursor.statements == [
+            initializer._LOWERCASE_USER_EMAILS_SQL,
+            initializer._EMAIL_COLLISIONS_SQL,
+        ]
+        out = capsys.readouterr().out
+        assert "Lower-cased 3 user email(s); 1 address(es)" in out
+        assert "@" not in out
+
+    def test_instructor_email_foreign_key_cascades_updates(self):
+        src = _source()
+        fk = src[src.index("ADD CONSTRAINT fk_chatlogs_notifications_instructor_email"):]
+        assert "ON UPDATE CASCADE" in fk[: fk.index(";")]

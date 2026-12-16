@@ -15,9 +15,12 @@ x-amazon-apigateway-request-validators:
   all:
     validateRequestParameters: true
     validateRequestBody: true
+  # Security review L7: the keys used to end in a stray quote
+  # (validateRequestParameters"), so API Gateway validated nothing. Every
+  # parameter marked required below is one its Lambda also requires.
   params-only:
-    validateRequestParameters": true
-    validateRequestBody": false
+    validateRequestParameters: true
+    validateRequestBody: false
 x-amazon-apigateway-request-validator: params-only
 x-amazon-apigateway-gateway-responses:
   UNAUTHORIZED:
@@ -1307,7 +1310,7 @@ paths:
           description: ID of the course
         - in: query
           name: llm_verdict
-          required: true
+          required: false
           schema:
             type: boolean
           description: LLM verdict to determine the module score
@@ -1596,70 +1599,6 @@ paths:
         httpMethod: "POST"
         type: "aws_proxy"
 
-  /instructor/events_notify:
-    options:
-      summary: CORS support
-      description: |
-        Enable CORS by returning correct headers
-      responses:
-        200:
-          $ref: "#/components/responses/Success"
-      x-amazon-apigateway-integration:
-        type: mock
-        requestTemplates:
-          application/json: |
-            {
-              "statusCode" : 200
-            }
-        responses:
-          default:
-            statusCode: "200"
-            responseParameters:
-              method.response.header.Access-Control-Allow-Headers: "'Content-Type,X-Amz-Date,Authorization,X-Api-Key'"
-              method.response.header.Access-Control-Allow-Methods: "'*'"
-              method.response.header.Access-Control-Allow-Origin: "'*'"
-            responseTemplates:
-              application/json: |
-                {}
-    post:
-      tags:
-        - Events
-      summary: Notify clients of an event
-      operationId: events_notify_POST
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              properties:
-                message:
-                  type: string
-                  description: The message to send
-                sessionId:
-                  type: string
-                  description: The session ID
-      responses:
-        "200":
-          description: Notification sent
-        "400":
-          description: Invalid value
-        "401":
-          description: Unauthorized
-        "429":
-          description: Too Many Requests
-        "500":
-          description: Internal Server Error
-      security:
-        - instructorAuthorizer: []
-      x-amazon-apigateway-integration:
-        uri:
-          Fn::Sub: "arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${NotificationFunction.Arn}/invocations"
-        passthroughBehavior: "when_no_match"
-        httpMethod: "POST"
-        type: "aws_proxy"
-
-
   /instructor/course_messages:
     options:
       summary: CORS support
@@ -1843,7 +1782,7 @@ paths:
             type: string
         - in: query
           name: module_name
-          required: true
+          required: false
           description: Name of the module
           schema:
             type: string
@@ -2301,7 +2240,7 @@ paths:
             type: string
         - in: query
           name: module_name
-          required: true
+          required: false
           description: Name of the module
           schema:
             type: string
@@ -2571,7 +2510,7 @@ paths:
             type: string
         - in: query
           name: module_name
-          required: true
+          required: false
           description: Name of the module
           schema:
             type: string
@@ -2651,7 +2590,7 @@ paths:
             type: string
         - in: query
           name: module_name
-          required: true
+          required: false
           description: Name of the module
           schema:
             type: string

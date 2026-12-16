@@ -1,5 +1,6 @@
 """Chatbot V2 Lambda handler — orchestrates the structured learning pipeline."""
 
+import copy
 import os
 import json
 import time
@@ -39,6 +40,7 @@ from rds_projection import persist_message_to_rds, log_engagement
 from constants.models import RESPONSE_MODEL_ID, RESPONSE_MAX_TOKENS
 from math_classifier import classify_math_intent
 from math_compute_client import invoke_math_compute
+from rate_limit import consume_turn, seconds_until_reset, turns_per_hour
 from tutor_integration import (
     is_tutor_active, should_enter_tutoring, create_tutor_state,
     process_tutor_turn, get_initial_tutor_prompt,
@@ -49,6 +51,8 @@ REGION = os.environ.get("REGION", "ca-central-1")
 RAG_RETRIEVAL_FUNCTION_ARN = os.environ.get("RAG_RETRIEVAL_FUNCTION_ARN", "")
 SESSION_STATE_TABLE = os.environ.get("SESSION_STATE_TABLE", "")
 CHAT_HISTORY_TABLE = os.environ.get("CHAT_HISTORY_TABLE", "")
+# Per-user turn counter (security review M3). Unset = no limit (local tests).
+CHAT_RATE_LIMIT_TABLE = os.environ.get("CHAT_RATE_LIMIT_TABLE", "")
 DB_SECRET_ARN = os.environ.get("DB_SECRET_ARN", "")
 DB_PROXY_ENDPOINT = os.environ.get("DB_PROXY_ENDPOINT", "")
 APPSYNC_API_URL = os.environ.get("APPSYNC_API_URL", "")
@@ -82,6 +86,18 @@ _db_connection = None
 
 CORS_HEADERS = {"Content-Type": "application/json", "Access-Control-Allow-Headers": "*",
     "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Methods": "*"}
+
+
+# Input limits (security review L10), above the UI's own 2,096-character cap.
+MAX_MESSAGE_CHARS = 4000
+MAX_SESSION_NAME_CHARS = 200
+
+
+# Security review L11: verify the RDS Proxy's certificate and host name, not just
+# encrypt. The proxy presents an ACM certificate that chains to Amazon Trust
+# Services roots, which this system bundle (Amazon Linux 2023 Lambda image)
+# includes.
+RDS_PROXY_CA_BUNDLE = "/etc/pki/tls/certs/ca-bundle.crt"
 
 
 def _get_guardrail_config() -> tuple[str, str]:
@@ -145,20 +161,24 @@ def _get_db_connection():
         secret = json.loads(_secrets_client.get_secret_value(SecretId=DB_SECRET_ARN)["SecretString"])
         _db_connection = psycopg2.connect(
             f"dbname={secret['dbname']} user={secret['username']} password={secret['password']} "
-            f"host={DB_PROXY_ENDPOINT} port={secret['port']} sslmode=require"
+            f"host={DB_PROXY_ENDPOINT} port={secret['port']} sslmode=verify-full sslrootcert={RDS_PROXY_CA_BUNDLE}"
         )
     return _db_connection
 
 
 # One query proves the whole chain: the session belongs to the caller (via their
 # enrolment's Student_Modules row), the module is that session's module, the
-# module is active, and it belongs to the requested course.
+# module is active, and it belongs to the requested course. The course must also
+# be Active, unless the caller is one of its instructors (preview): setting a
+# course Inactive cuts its students off (security review M1). Same condition as
+# cdk/lambda/lib/accessControl.js.
 _SESSION_ACCESS_SQL = '''
     SELECT 1
     FROM "Sessions" s
     JOIN "Student_Modules" sm ON sm.student_module_id = s.student_module_id
     JOIN "Enrolments" e ON e.enrolment_id = sm.enrolment_id
     JOIN "Users" u ON u.user_id = e.user_id
+    JOIN "Courses" c ON c.course_id = e.course_id
     JOIN "Course_Modules" cm ON cm.module_id = sm.course_module_id
     JOIN "Course_Concepts" cc ON cc.concept_id = cm.concept_id
     WHERE s.session_id = %s
@@ -167,6 +187,8 @@ _SESSION_ACCESS_SQL = '''
       AND e.course_id = %s
       AND cc.course_id = %s
       AND cm.status = 'active'
+      AND (c.course_student_access = TRUE
+           OR (e.enrolment_type = 'instructor' AND e.access_enabled IS NOT FALSE))
     LIMIT 1
 '''
 
@@ -528,10 +550,13 @@ def _session_state_view(state) -> dict:
 
 
 def _caller_email(event) -> str:
-    """The email the API Gateway authorizer proved, or "" if absent."""
+    """The email the API Gateway authorizer proved, lower-cased, or "" if absent.
+
+    Emails compare in lower case everywhere (security review L9).
+    """
     request_context = (event or {}).get("requestContext") or {}
     authorizer = request_context.get("authorizer") or {}
-    return authorizer.get("email") or ""
+    return (authorizer.get("email") or "").strip().lower()
 
 
 def _caller_id(event) -> str:
@@ -568,7 +593,7 @@ def handler(event, context):
         module_id = query_params.get("module_id", "")
         session_name = query_params.get("session_name", "New Chat")
         body = json.loads(event.get("body", "{}") or "{}")
-        message_content = body.get("message_content", "")
+        message_content = body.get("message_content") or ""
 
         # The caller is the email the authorizer proved, never a query parameter.
         user_email = _caller_email(event)
@@ -580,6 +605,12 @@ def handler(event, context):
             return {"statusCode": 400, "headers": CORS_HEADERS, "body": json.dumps("Missing required parameter: session_id")}
         if not module_id:
             return {"statusCode": 400, "headers": CORS_HEADERS, "body": json.dumps("Missing required parameter: module_id")}
+        # Security review L10: the UI caps messages at 2,096 characters; anything
+        # longer (or not text) comes from outside the app.
+        if not isinstance(message_content, str) or len(message_content) > MAX_MESSAGE_CHARS:
+            return {"statusCode": 400, "headers": CORS_HEADERS, "body": json.dumps("message_content is too long")}
+        if not isinstance(session_name, str) or len(session_name) > MAX_SESSION_NAME_CHARS:
+            return {"statusCode": 400, "headers": CORS_HEADERS, "body": json.dumps("session_name is too long")}
 
         logger.append_keys(session_id=session_id, course_id=course_id)
         logger.info("Processing chatbot V2 request")
@@ -611,6 +642,23 @@ def handler(event, context):
             logger.warning("Chat access denied: caller is not enrolled or does not own the session",
                            extra={"module_id": module_id})
             return {"statusCode": 403, "headers": CORS_HEADERS, "body": json.dumps("Forbidden")}
+
+        # Per-user turn limit (security review M3). After the access check, so
+        # refused requests don't count; before any model call, so a refused turn
+        # costs nothing. Nothing is streamed: the client reads the 429.
+        if CHAT_RATE_LIMIT_TABLE:
+            caller_id = _caller_id(event)
+            limit = turns_per_hour()
+            if caller_id and not consume_turn(_dynamodb_resource.Table(CHAT_RATE_LIMIT_TABLE), caller_id, limit):
+                retry_after = seconds_until_reset()
+                # The ObservabilityStack alarm counts this exact message.
+                logger.warning("Chat rate limit exceeded",
+                               extra={"user_id": caller_id, "limit": limit, "retry_after_seconds": retry_after})
+                return {
+                    "statusCode": 429,
+                    "headers": {**CORS_HEADERS, "Retry-After": str(retry_after)},
+                    "body": json.dumps({"error": "rate_limited", "retry_after_seconds": retry_after}),
+                }
 
         # Wall-clock turn start = the user message's time_sent. Threaded into
         # every persist path so RDS history ordering reflects TURN time, not
@@ -825,6 +873,11 @@ def handler(event, context):
 
         if evaluation is not None:
             logger.info("Evaluation complete", extra={"correct": evaluation.correct, "partial": evaluation.partial})
+
+        # Security review M2: keep the state as it was before this answer was
+        # graded. If the guardrail then blocks the student's input (a prompt
+        # attack, for example), the turn is undone and its grading never counts.
+        state_before_turn = copy.deepcopy(state)
 
         # Step 4: Update state
         if evaluation is not None:
@@ -1163,7 +1216,14 @@ def handler(event, context):
             # "complete", regenerated, and was blocked again: an infinite
             # completion loop that never latches post_completion. Mirror the
             # normal turn's end-of-turn bookkeeping (interactions + state persist).
-            state.interactions += 1
+            if block_stage == "input":
+                # The student's own message was blocked, so nothing in it counts
+                # (security review M2): restore the state from before it was
+                # graded, and don't count the turn toward completion's minimum
+                # interactions. A completion verdict from an earlier turn stays.
+                state = state_before_turn
+            else:
+                state.interactions += 1
             try:
                 _persist_session_state(state)
             except Exception:
@@ -1199,8 +1259,12 @@ def handler(event, context):
             # pending are mutually exclusive).
             state.completion_pending = False
 
-        # Discuss concepts that appear in the student's message
-        if message_content and state.module_concepts:
+        # Discuss concepts that appear in the student's message, but only on a
+        # turn the evaluator judged correct or partly correct (security review
+        # M2). Students can read the topic list, and pasting it used to count
+        # every topic as discussed toward completion.
+        answer_showed_understanding = evaluation is not None and (evaluation.correct or evaluation.partial)
+        if message_content and state.module_concepts and answer_showed_understanding:
             student_concepts = [c for c in state.module_concepts if c.lower() in message_content.lower()]
             if student_concepts:
                 state = discuss_concepts(state, student_concepts)

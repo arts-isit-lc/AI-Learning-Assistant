@@ -15,6 +15,11 @@ export const POLLING_INTERVAL_MS = 5000;
  *  "Timed out" while they were still running (CLAUDE_HISTORY.md, 2026-12-15). */
 export const POLLING_TIMEOUT_SECONDS = 1800;
 
+/** Largest upload accepted (bytes). The backend's presigned POST enforces the
+ *  same cap, which is the ingestion pipeline's own limit (security review L4);
+ *  checking here just fails faster, before any request. */
+export const MAX_UPLOAD_BYTES = 200 * 1024 * 1024;
+
 /** XHR upload timeout matching presigned URL expiry (milliseconds) */
 export const XHR_UPLOAD_TIMEOUT_MS = 300000;
 

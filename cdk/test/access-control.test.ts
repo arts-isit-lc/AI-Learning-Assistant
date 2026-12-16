@@ -15,6 +15,7 @@ export {};
 const {
   verifyStudentAccess,
   verifyStudentOwnsSession,
+  studentCanUseCourse,
 } = require("../lambda/lib/accessControl.js");
 
 /** Build a mock `postgres` tagged-template that returns `rows` and records the
@@ -61,5 +62,39 @@ describe("verifyStudentAccess (H3 / files / file_url)", () => {
     await verifyStudentAccess(mockSql([], rec), "a@b.com", "course-1", "mod-1");
     // SQL interpolates email, then module_id, then course_id.
     expect(rec.values[0]).toEqual(["a@b.com", "mod-1", "course-1"]);
+  });
+});
+
+// Security review M1: an Inactive course cuts its students off. Every student
+// check requires an Active course, unless the caller's enrolment is an
+// instructor's (preview) whose access an admin hasn't switched off.
+describe("Inactive courses (M1)", () => {
+  const ACTIVE_OR_INSTRUCTOR =
+    "(c.course_student_access = TRUE OR (e.enrolment_type = 'instructor' AND e.access_enabled IS NOT FALSE))";
+
+  function sqlTextOf(fn: (sql: any) => Promise<unknown>): Promise<string> {
+    let text = "";
+    const sql = (strings: TemplateStringsArray) => {
+      text = strings.join("?").replace(/\s+/g, " ");
+      return Promise.resolve([]);
+    };
+    return fn(sql).then(() => text);
+  }
+
+  it.each([
+    ["verifyStudentAccess", (sql: any) => verifyStudentAccess(sql, "a@b.com", "c1", "m1")],
+    ["verifyStudentOwnsSession", (sql: any) => verifyStudentOwnsSession(sql, "a@b.com", "s1")],
+    ["studentCanUseCourse", (sql: any) => studentCanUseCourse(sql, "a@b.com", "c1")],
+  ])("%s requires an Active course or an instructor enrolment", async (_name, call) => {
+    const text = await sqlTextOf(call);
+    expect(text).toContain('JOIN "Courses" c ON c.course_id = e.course_id');
+    expect(text).toContain(ACTIVE_OR_INSTRUCTOR);
+  });
+
+  it("studentCanUseCourse scopes by caller email and course, and reports the result", async () => {
+    const rec = { values: [] as any[][] };
+    expect(await studentCanUseCourse(mockSql([{ "?column?": 1 }], rec), "a@b.com", "c1")).toBe(true);
+    expect(rec.values[0]).toEqual(["a@b.com", "c1"]);
+    expect(await studentCanUseCourse(mockSql([]), "a@b.com", "c1")).toBe(false);
   });
 });

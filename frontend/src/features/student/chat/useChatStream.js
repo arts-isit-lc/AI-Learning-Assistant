@@ -39,6 +39,15 @@ function parseBlocks(blocks) {
  * best-effort side effects go through `apiClient` directly (fire-and-forget
  * streaming triggers, not cacheable data — deliberate exception to the Query rule).
  */
+/** Banner text for a turn refused by the per-user hourly limit. */
+export function rateLimitMessage(retryAfterSeconds) {
+  const minutes = Math.ceil(Number(retryAfterSeconds) / 60)
+  const when = Number.isFinite(minutes) && minutes > 0
+    ? `in about ${minutes} minute${minutes === 1 ? "" : "s"}`
+    : "later"
+  return `You've sent a lot of messages this hour. You can continue ${when}.`
+}
+
 export function useChatStream({ courseId, moduleId }) {
   const queryClient = useQueryClient()
   const [streamingText, setStreamingText] = useState("")
@@ -89,6 +98,8 @@ export function useChatStream({ courseId, moduleId }) {
           sessionName: ctx.sessionName,
           messageContent: ctx.messageContent ?? null,
           source: ctx.source || "submit",
+          // Shown instead of the generic failure text when set.
+          message: payload?.message,
         })
         return
       }
@@ -276,11 +287,18 @@ export function useChatStream({ courseId, moduleId }) {
           },
           messageContent ? { message_content: messageContent } : undefined
         )
-        .then((resp) => {
-          // Refused (not enrolled / not this student's session): the chatbot
-          // streams nothing in that case, so end the turn now instead of waiting
-          // for the watchdog.
-          if (resp.status === 401 || resp.status === 403) {
+        .then(async (resp) => {
+          // Over the per-user turn limit (security review M3): nothing was
+          // streamed, so end the turn now and say when the student can continue.
+          if (resp.status === 429) {
+            const body = await resp.json().catch(() => ({}))
+            finalizeTurn({ error: true, message: rateLimitMessage(body?.retry_after_seconds) })
+            return null
+          }
+          // Refused (not enrolled, not this student's session, course inactive)
+          // or rejected (400): the chatbot streams nothing in these cases, so end
+          // the turn now instead of waiting for the watchdog.
+          if (resp.status === 400 || resp.status === 401 || resp.status === 403) {
             finalizeTurn({ error: true })
             return null
           }

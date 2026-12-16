@@ -19,13 +19,15 @@ describe('Cognito', () => {
     apiTemplate.hasResourceProperties('AWS::Cognito::UserPool', { DeletionProtection: 'ACTIVE' });
   });
 
-  test('Cognito.2: the identity pool allows no guest identities', () => {
-    apiTemplate.hasResourceProperties('AWS::Cognito::IdentityPool', {
-      AllowUnauthenticatedIdentities: false,
-    });
-    apiTemplate.hasResourceProperties('AWS::Cognito::IdentityPoolRoleAttachment', {
-      Roles: Match.not(Match.objectLike({ unauthenticated: Match.anyValue() })),
-    });
+  // Cognito.2 (no guest identities) is met by having no identity pool at all:
+  // the SPA never used one, and it gave every signed-in user AWS credentials
+  // (security review L5). The groups carry no IAM role either.
+  test('Cognito.2: there is no identity pool, so no guest identities', () => {
+    apiTemplate.resourceCountIs('AWS::Cognito::IdentityPool', 0);
+    apiTemplate.resourceCountIs('AWS::Cognito::IdentityPoolRoleAttachment', 0);
+    for (const group of Object.values(apiTemplate.findResources('AWS::Cognito::UserPoolGroup')) as any[]) {
+      expect(group.Properties.RoleArn).toBeUndefined();
+    }
   });
 });
 

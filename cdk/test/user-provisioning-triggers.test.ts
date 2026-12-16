@@ -154,7 +154,8 @@ describe("addStudentOnSignUp (PostConfirmation) — authoritative row creation",
     expect(mockSql.calls[0]).toContain(SELECT_ROLES);
     expect(mockSql.calls[1]).toContain(INSERT_ROW);
     expect(mockSql.calls[1]).toContain("ON CONFLICT (user_email) DO NOTHING");
-    // values: user_email, username(=email), first, last, preferred(=first), role
+    // values: user_email, username(=email), first, last, preferred(=first), role,
+    // then the email again for the NOT EXISTS duplicate guard
     expect(mockSql.values[1]).toEqual([
       "nehasen@student.ubc.ca",
       "nehasen@student.ubc.ca",
@@ -162,6 +163,7 @@ describe("addStudentOnSignUp (PostConfirmation) — authoritative row creation",
       "Sen",
       "Neha",
       "student",
+      "nehasen@student.ubc.ca", // the case-insensitive duplicate guard (L9)
     ]);
 
     // Cognito group assignment to "student"
@@ -190,6 +192,64 @@ describe("addStudentOnSignUp (PostConfirmation) — authoritative row creation",
     expect(addCall![0].input.GroupName).toBe("instructor");
   });
 
+  // Security review L1: a stale row's "admin" role is never copied into Cognito.
+  it.each([
+    [["admin"], "student"],
+    [["admin", "instructor"], "instructor"],
+    [["techadmin"], "student"],
+  ])("assigns only student or instructor for an existing row with roles %j", async (roles, expected) => {
+    mockSql.queueResult([{ roles }]); // existing row
+    mockSql.queueResult([]); // INSERT (no-op via ON CONFLICT)
+
+    await postConfirmationHandler(confirmationEvent());
+
+    const groups = mockCognitoSend.mock.calls
+      .map(([c]) => c?.input?.GroupName)
+      .filter(Boolean);
+    expect(groups).toEqual([expected]);
+  });
+
+  it("leaves an existing account's groups alone when a password reset is confirmed", async () => {
+    mockGroups = ["admin"];
+    mockSql.queueResult([{ roles: ["admin"] }]);
+    mockSql.queueResult([]);
+
+    const event = { ...confirmationEvent(), triggerSource: "PostConfirmation_ConfirmForgotPassword" };
+    const res = await postConfirmationHandler(event);
+
+    expect(res).toBe(event);
+    const added = mockCognitoSend.mock.calls.filter(([c]) => c?.input?.GroupName !== undefined);
+    expect(added).toHaveLength(0);
+  });
+
+  it("still assigns a group on a password reset when the account has none", async () => {
+    mockGroups = [];
+    mockSql.queueResult([]);
+    mockSql.queueResult([]);
+
+    await postConfirmationHandler({
+      ...confirmationEvent(),
+      triggerSource: "PostConfirmation_ConfirmForgotPassword",
+    });
+
+    const added = mockCognitoSend.mock.calls.filter(([c]) => c?.input?.GroupName !== undefined);
+    expect(added.map(([c]) => c.input.GroupName)).toEqual(["student"]);
+  });
+
+  // Security review L9: emails are stored and matched in lower case.
+  it("stores and looks up the email in lower case, and never adds a second row in another case", async () => {
+    mockSql.queueResult([]); // SELECT
+    mockSql.queueResult([]); // INSERT
+
+    await postConfirmationHandler(confirmationEvent({ email: "  NehaSen@Student.UBC.ca " }));
+
+    expect(mockSql.calls[0]).toContain("WHERE lower(user_email) = ?");
+    expect(mockSql.values[0]).toEqual(["nehasen@student.ubc.ca"]);
+    expect(mockSql.calls[1]).toContain('WHERE NOT EXISTS (SELECT 1 FROM "Users" WHERE lower(user_email) = ?)');
+    expect(mockSql.values[1][0]).toBe("nehasen@student.ubc.ca");
+    expect(mockSql.values[1][6]).toBe("nehasen@student.ubc.ca");
+  });
+
   it("creates the row with NULL names when name attributes are absent", async () => {
     mockSql.queueResult([]); // SELECT
     mockSql.queueResult([]); // INSERT
@@ -203,6 +263,7 @@ describe("addStudentOnSignUp (PostConfirmation) — authoritative row creation",
       null,
       null,
       "student",
+      "nehasen@student.ubc.ca", // the case-insensitive duplicate guard (L9)
     ]);
   });
 
@@ -300,6 +361,20 @@ describe("adjustUserRoles (PostAuthentication) — self-heal net", () => {
 // ---------------------------------------------------------------------------
 // PostAuthentication: never sync roles from an unverified email
 // ---------------------------------------------------------------------------
+describe("adjustUserRoles — email case (security review L9)", () => {
+  it("finds the row case-insensitively with the lower-cased email", async () => {
+    mockGroups = ["student"];
+    mockSql.queueResult([{ roles: ["student"] }]); // existing row (any case)
+
+    await postAuthHandler(confirmationEvent({ email: "NehaSen@Student.UBC.ca" }));
+
+    expect(mockSql.calls[0]).toContain("WHERE lower(user_email) = ?");
+    expect(mockSql.values[0]).toEqual(["nehasen@student.ubc.ca"]);
+    // The row exists, so no self-heal INSERT adds a second one.
+    expect(mockSql.calls.some((c) => c.includes(INSERT_ROW))).toBe(false);
+  });
+});
+
 describe("adjustUserRoles — unverified email", () => {
   // The escalation this guards: a student changes their (unverified) email to an
   // instructor's address, then signs in. Syncing would look up the instructor's

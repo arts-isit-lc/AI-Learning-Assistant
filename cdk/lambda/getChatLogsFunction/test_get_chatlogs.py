@@ -102,3 +102,11 @@ def test_access_check_failure_returns_500(io, monkeypatch):
     monkeypatch.setattr(gcl, "connect_to_db", boom)
     assert gcl.lambda_handler(_event(), _CTX)["statusCode"] == 500
     assert io.listed == []
+
+
+def test_query_email_differing_only_in_case_is_the_callers(io):
+    # Security review L9: emails compare in lower case; the prefix uses the
+    # authorizer's (lower-case) email.
+    resp = gcl.lambda_handler(_event(instructor_email="Prof@UBC.ca", caller="Prof@UBC.ca"), _CTX)
+    assert resp["statusCode"] == 200
+    assert io.listed == ["c1/prof@ubc.ca/"]

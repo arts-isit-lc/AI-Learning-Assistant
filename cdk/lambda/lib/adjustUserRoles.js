@@ -8,7 +8,8 @@ const client = new CognitoIdentityProviderClient();
 
 exports.handler = async (event) => {
   const { userName, userPoolId } = event;
-  const email = event.request.userAttributes.email;
+  // Looked up in lower case, as stored (security review L9).
+  const email = String(event.request.userAttributes.email || "").trim().toLowerCase();
 
   // Roles are looked up by email and copied into Cognito groups, so only trust
   // a verified address: an unverified one may be someone else's, and syncing on
@@ -40,7 +41,7 @@ exports.handler = async (event) => {
     // Retrieve roles from the database
     const dbUser = await sqlConnection`
       SELECT roles FROM "Users"
-      WHERE user_email = ${email};
+      WHERE lower(user_email) = ${email};
     `;
 
     // Self-heal net: a confirmed, authenticated user with no "Users" row. This
@@ -81,7 +82,7 @@ exports.handler = async (event) => {
         await sqlConnection`
           UPDATE "Users"
           SET roles = array_append(roles, 'admin')
-          WHERE user_email = ${email};
+          WHERE lower(user_email) = ${email};
         `;
         console.log('DB roles updated to include admin');
       }
@@ -93,7 +94,7 @@ exports.handler = async (event) => {
         await sqlConnection`
           UPDATE "Users"
           SET roles = ${[cognitoNonAdminRole]}
-          WHERE user_email = ${email};
+          WHERE lower(user_email) = ${email};
         `;
         console.log(`DB roles updated to match Cognito (${cognitoNonAdminRole})`);
       } else if (dbRoles.length && dbRoles[0] !== cognitoNonAdminRole) {

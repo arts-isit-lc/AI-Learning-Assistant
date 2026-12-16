@@ -37,8 +37,15 @@ _secrets_client = boto3.client("secretsmanager", region_name=REGION)
 _db_connection = None
 
 
+# Security review L11: verify the RDS Proxy's certificate and host name, not just
+# encrypt. The proxy presents an ACM certificate that chains to Amazon Trust
+# Services roots, which this system bundle (Amazon Linux 2023 Lambda image)
+# includes.
+RDS_PROXY_CA_BUNDLE = "/etc/pki/tls/certs/ca-bundle.crt"
+
+
 def _get_db_connection():
-    """Open (or reuse) a psycopg2 connection to RDS via the proxy (sslmode=require)."""
+    """Open (or reuse) a psycopg2 connection to RDS via the proxy (sslmode=verify-full)."""
     global _db_connection
     if _db_connection is None or _db_connection.closed:
         secret = json.loads(
@@ -46,7 +53,7 @@ def _get_db_connection():
         )
         _db_connection = psycopg2.connect(
             f"dbname={secret['dbname']} user={secret['username']} password={secret['password']} "
-            f"host={DB_PROXY_ENDPOINT} port={secret['port']} sslmode=require"
+            f"host={DB_PROXY_ENDPOINT} port={secret['port']} sslmode=verify-full sslrootcert={RDS_PROXY_CA_BUNDLE}"
         )
     return _db_connection
 

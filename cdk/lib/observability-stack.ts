@@ -1205,6 +1205,48 @@ export class ObservabilityStack extends cdk.Stack {
       new cloudwatchActions.SnsAction(this.criticalTopic)
     );
 
+    // --- Chat rate-limit alarm (security review M3) ---
+    // The chatbot refuses a user's turns past CHAT_TURNS_PER_HOUR and logs
+    // "Chat rate limit exceeded". A student who reaches the limit and retries
+    // produces a few refusals; a script produces many. Ten in five minutes
+    // means someone is driving Bedrock spend, so it pages.
+    const rateLimitMetricFilter = new logs.MetricFilter(
+      this,
+      "ChatRateLimitMetricFilter",
+      {
+        logGroup: guardrailLogGroup,
+        filterPattern: logs.FilterPattern.stringValue("$.message", "=", "Chat rate limit exceeded"),
+        metricNamespace: "AILA/Chatbot",
+        metricName: "ChatRateLimitRefusals",
+        metricValue: "1",
+        defaultValue: 0,
+      }
+    );
+
+    const rateLimitAlarm = new cloudwatch.Alarm(this, "ChatRateLimitAlarm", {
+      alarmName: `AILA-${this.appEnvironment}-Chat-RateLimit`,
+      alarmDescription: [
+        `Chat turns refused by the per-user limit in ${chatbotFunctionName}.`,
+        `Someone is sending many more chat turns than a student would.`,
+        `Investigation steps:`,
+        `  - In /aws/lambda/${chatbotFunctionName}, find "Chat rate limit exceeded"; user_id is the caller's Cognito sub.`,
+        `  - Look up the user: aws cognito-idp list-users --filter 'sub = "<user_id>"'.`,
+        `  - Disable the account if the traffic is abuse.`,
+      ].join("\n"),
+      metric: rateLimitMetricFilter.metric({
+        statistic: "Sum",
+        period: cdk.Duration.minutes(5),
+      }),
+      threshold: 10,
+      evaluationPeriods: 1,
+      comparisonOperator:
+        cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+      treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+    });
+    rateLimitAlarm.addAlarmAction(
+      new cloudwatchActions.SnsAction(this.criticalTopic)
+    );
+
     // --- X-Ray Sampling Rule (Req 13.1, 13.2, 13.3) ---
     new xray.CfnSamplingRule(this, 'SamplingRule', {
       samplingRule: {

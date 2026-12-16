@@ -18,7 +18,12 @@ async function initializeConnection(SM_DB_CREDENTIALS, RDS_PROXY_ENDPOINT) {
       username: credentials.username,
       password: credentials.password,
       database: credentials.dbname,
-      ssl: 'require',
+      // Security review L11: verify the RDS Proxy's certificate and host name.
+      // postgres.js treats any value other than require/allow/prefer as
+      // "verify" (rejectUnauthorized stays true, servername is the host). The
+      // proxy's ACM certificate chains to Amazon Trust Services roots, which
+      // are in Node's built-in CA store.
+      ssl: 'verify-full',
     };
 
     // Create the PostgreSQL connection

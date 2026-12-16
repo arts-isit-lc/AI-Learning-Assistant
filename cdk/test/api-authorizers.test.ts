@@ -89,6 +89,14 @@ describe.each(AUTHORIZERS)("%s authorizer", (_name, path) => {
     });
   });
 
+  it("passes the email on in lower case (security review L9)", async () => {
+    mockVerify.mockResolvedValue({ sub: "user-sub", email: " Prof.Smith@UBC.ca ", email_verified: true });
+
+    const resp = await loadHandler(path)(event);
+
+    expect(resp.context).toEqual({ userId: "user-sub", email: "prof.smith@ubc.ca" });
+  });
+
   it("rejects a token whose email is not verified", async () => {
     mockVerify.mockResolvedValue({ sub: "user-sub", email: "victim@ubc.ca", email_verified: false });
 

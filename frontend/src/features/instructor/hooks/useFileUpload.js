@@ -1,6 +1,6 @@
 import { useReducer, useCallback, useRef } from "react"
 import apiClient from "@/services/api"
-import { XHR_UPLOAD_TIMEOUT_MS } from "@/constants/uploadConfig"
+import { MAX_UPLOAD_BYTES, XHR_UPLOAD_TIMEOUT_MS } from "@/constants/uploadConfig"
 import { cleanFileName, removeFileExtension, getFileType } from "@/utils/fileHelpers"
 
 // Ported from the legacy hook — presigned-URL upload via a raw XHR (progress +
@@ -96,7 +96,18 @@ export function useFileUpload({ courseId, moduleId, moduleName }) {
       const fileType = getFileType(file.name)
       const fileName = cleanFileName(removeFileExtension(file.name))
 
-      let presignedUrl, fileId, contentType
+      if (file.size > MAX_UPLOAD_BYTES) {
+        const tempId = `temp-${Date.now()}-${Math.random().toString(36).slice(2)}`
+        const error = `This file is ${Math.ceil(file.size / (1024 * 1024))} MB; the limit is ${MAX_UPLOAD_BYTES / (1024 * 1024)} MB.`
+        dispatch({ type: "ADD_FILE", payload: { fileId: tempId, fileName: file.name } })
+        dispatch({ type: "UPLOAD_FAILED", payload: { fileId: tempId, error } })
+        throw new Error(error)
+      }
+
+      // `upload` is a presigned POST form whose policy caps the size (security
+      // review L4). `presignedurl` is the older backend's PUT URL, kept so this
+      // build works while the backend deploy catches up.
+      let upload, presignedUrl, fileId, contentType
       try {
         const response = await apiClient.get("instructor/generate_presigned_url", {
           course_id: courseId,
@@ -105,6 +116,7 @@ export function useFileUpload({ courseId, moduleId, moduleName }) {
           file_type: fileType,
           file_name: fileName,
         })
+        upload = response.upload
         presignedUrl = response.presignedurl
         fileId = response.file_id
         contentType = response.content_type
@@ -150,10 +162,21 @@ export function useFileUpload({ courseId, moduleId, moduleName }) {
           reject(new Error(error))
         }
 
-        xhr.open("PUT", presignedUrl)
-        xhr.timeout = XHR_UPLOAD_TIMEOUT_MS
-        xhr.setRequestHeader("Content-Type", contentType || file.type || "application/octet-stream")
-        xhr.send(file)
+        if (upload?.url) {
+          // The signed fields (key, Content-Type, policy, signature) go first;
+          // S3 requires the file to be the last form field.
+          const form = new FormData()
+          for (const [name, value] of Object.entries(upload.fields || {})) form.append(name, value)
+          form.append("file", file)
+          xhr.open("POST", upload.url)
+          xhr.timeout = XHR_UPLOAD_TIMEOUT_MS
+          xhr.send(form)
+        } else {
+          xhr.open("PUT", presignedUrl)
+          xhr.timeout = XHR_UPLOAD_TIMEOUT_MS
+          xhr.setRequestHeader("Content-Type", contentType || file.type || "application/octet-stream")
+          xhr.send(file)
+        }
       })
     },
     [courseId, moduleId, moduleName]

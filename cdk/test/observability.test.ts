@@ -56,3 +56,25 @@ describe('Guardrail Failure Observability', () => {
     });
   });
 });
+
+// Security review M3: refusals by the per-user chat limit page someone.
+describe('chat rate-limit alarm', () => {
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const { createObservabilityTemplate } = require('./helpers/stack-setup');
+  const t = createObservabilityTemplate();
+
+  test('counts the chatbot log line and pages at 10 refusals in 5 minutes', () => {
+    t.hasResourceProperties('AWS::Logs::MetricFilter', {
+      FilterPattern: '{ $.message = "Chat rate limit exceeded" }',
+      LogGroupName: '/aws/lambda/Test-MultimodalRagStack-chatbotV2Function',
+    });
+    t.hasResourceProperties('AWS::CloudWatch::Alarm', {
+      AlarmName: 'AILA-dev-Chat-RateLimit',
+      Threshold: 10,
+      Period: 300,
+      EvaluationPeriods: 1,
+      ComparisonOperator: 'GreaterThanOrEqualToThreshold',
+      TreatMissingData: 'notBreaching',
+    });
+  });
+});

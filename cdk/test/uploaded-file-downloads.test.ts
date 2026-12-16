@@ -68,6 +68,8 @@ jest.mock("../lambda/lib/lib.js", () => ({
 jest.mock("../lambda/lib/accessControl.js", () => ({
   verifyStudentAccess: jest.fn(async () => "enrolment-1"),
   verifyStudentOwnsSession: jest.fn(),
+  // The Active-course guard (security review M1); allowed here.
+  studentCanUseCourse: jest.fn(async () => true),
 }));
 jest.mock(
   "@aws-sdk/client-s3",

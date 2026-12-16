@@ -9,6 +9,14 @@
  * The caller MUST pass the identity proven by the authorizer
  * (`event.requestContext.authorizer.email`) — never an email taken from a query
  * string — so a caller cannot impersonate another user.
+ *
+ * Inactive courses (security review M1). Setting a course Inactive
+ * (Courses.course_student_access = FALSE) cuts its students off: every student
+ * check below requires the course to be Active, unless the caller's enrolment
+ * is an instructor's whose access an admin hasn't switched off, so instructors
+ * can still preview the student view while they build the course. The chatbot
+ * (chatbot_v2/src/main.py) and deleteLastMessage apply the same condition in
+ * their own SQL; keep the three in step.
  */
 
 /**
@@ -25,12 +33,15 @@ async function verifyStudentAccess(sqlConn, email, courseId, moduleId) {
     SELECT e.enrolment_id
     FROM "Enrolments" e
     JOIN "Users" u ON u.user_id = e.user_id
+    JOIN "Courses" c ON c.course_id = e.course_id
     JOIN "Course_Concepts" cc ON cc.course_id = e.course_id
     JOIN "Course_Modules" cm ON cm.concept_id = cc.concept_id
     WHERE u.user_email = ${email}
       AND cm.module_id = ${moduleId}
       AND e.course_id = ${courseId}
       AND cm.status = 'active'
+      AND (c.course_student_access = TRUE
+           OR (e.enrolment_type = 'instructor' AND e.access_enabled IS NOT FALSE))
     LIMIT 1;
   `;
   return result.length > 0 ? result[0].enrolment_id : null;
@@ -54,8 +65,33 @@ async function verifyStudentOwnsSession(sqlConn, email, sessionId) {
     JOIN "Student_Modules" sm ON sm.student_module_id = s.student_module_id
     JOIN "Enrolments" e ON e.enrolment_id = sm.enrolment_id
     JOIN "Users" u ON u.user_id = e.user_id
+    JOIN "Courses" c ON c.course_id = e.course_id
     WHERE s.session_id = ${sessionId}
       AND u.user_email = ${email}
+      AND (c.course_student_access = TRUE
+           OR (e.enrolment_type = 'instructor' AND e.access_enabled IS NOT FALSE))
+    LIMIT 1;
+  `;
+  return result.length > 0;
+}
+
+/**
+ * Verify the caller may use the course as a student: they're enrolled and the
+ * course is Active (or they're one of its instructors, previewing). Guards the
+ * student routes that take a course_id but no session or file.
+ *
+ * @returns {Promise<boolean>}
+ */
+async function studentCanUseCourse(sqlConn, email, courseId) {
+  const result = await sqlConn`
+    SELECT 1
+    FROM "Enrolments" e
+    JOIN "Users" u ON u.user_id = e.user_id
+    JOIN "Courses" c ON c.course_id = e.course_id
+    WHERE u.user_email = ${email}
+      AND e.course_id = ${courseId}
+      AND (c.course_student_access = TRUE
+           OR (e.enrolment_type = 'instructor' AND e.access_enabled IS NOT FALSE))
     LIMIT 1;
   `;
   return result.length > 0;
@@ -88,4 +124,9 @@ async function instructorHasCourseAccess(sqlConn, email, courseId) {
   return rows.length > 0;
 }
 
-module.exports = { verifyStudentAccess, verifyStudentOwnsSession, instructorHasCourseAccess };
+module.exports = {
+  verifyStudentAccess,
+  verifyStudentOwnsSession,
+  studentCanUseCourse,
+  instructorHasCourseAccess,
+};

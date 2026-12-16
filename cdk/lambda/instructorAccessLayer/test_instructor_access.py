@@ -67,6 +67,11 @@ def test_caller_email_comes_from_the_authorizer():
     assert ia.caller_email(_event("prof@ubc.ca")) == "prof@ubc.ca"
 
 
+def test_caller_email_is_lower_case():
+    # Security review L9: emails compare in lower case everywhere.
+    assert ia.caller_email(_event(" Prof@UBC.ca ")) == "prof@ubc.ca"
+
+
 def test_caller_email_ignores_query_string():
     event = {"queryStringParameters": {"email": "victim@ubc.ca", "instructor_email": "victim@ubc.ca"}}
     assert ia.caller_email(event) == ""

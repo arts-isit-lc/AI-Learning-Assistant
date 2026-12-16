@@ -19,6 +19,13 @@ TABLE_NAME = None
 DB_SECRET_NAME = os.environ.get("SM_DB_CREDENTIALS")
 RDS_PROXY_ENDPOINT = os.environ.get("RDS_PROXY_ENDPOINT")
 
+# Security review L11: verify the RDS Proxy's certificate and host name, not just
+# encrypt. The proxy presents an ACM certificate that chains to Amazon Trust
+# Services roots, which this system bundle (Amazon Linux 2023 Lambda image)
+# includes.
+RDS_PROXY_CA_BUNDLE = "/etc/pki/tls/certs/ca-bundle.crt"
+
+
 def get_secret(secret_name, expect_json=True):
     global db_secret
     if db_secret is None:
@@ -58,7 +65,8 @@ def connect_to_db():
                 'password': secret["password"],
                 'host': RDS_PROXY_ENDPOINT,
                 'port': secret["port"],
-                'sslmode': 'require'
+                'sslmode': 'verify-full',
+                'sslrootcert': RDS_PROXY_CA_BUNDLE,
             }
             connection_string = " ".join([f"{key}={value}" for key, value in connection_params.items()])
             connection = psycopg2.connect(connection_string)
@@ -121,6 +129,9 @@ def verify_session_ownership(cursor, session_id, email):
     without this check any authenticated student could delete another student's
     messages by passing their session_id (IDOR). Parameterized to prevent
     injection.
+
+    The course must also be Active, unless the caller is one of its instructors
+    (security review M1; same condition as cdk/lambda/lib/accessControl.js).
     """
     cursor.execute(
         """
@@ -129,7 +140,10 @@ def verify_session_ownership(cursor, session_id, email):
         JOIN "Student_Modules" sm ON sm.student_module_id = s.student_module_id
         JOIN "Enrolments" e ON e.enrolment_id = sm.enrolment_id
         JOIN "Users" u ON u.user_id = e.user_id
+        JOIN "Courses" c ON c.course_id = e.course_id
         WHERE s.session_id = %s AND u.user_email = %s
+          AND (c.course_student_access = TRUE
+               OR (e.enrolment_type = 'instructor' AND e.access_enabled IS NOT FALSE))
         LIMIT 1;
         """,
         (session_id, email),
@@ -159,7 +173,8 @@ def lambda_handler(event, context):
     # IDOR guard (H2): verify the caller owns this session before deleting
     # anything. Identity comes from the authorizer context, never a query param.
     authorizer_ctx = (event.get("requestContext", {}) or {}).get("authorizer", {}) or {}
-    caller_email = authorizer_ctx.get("email", "")
+    # Lower case, as stored (security review L9).
+    caller_email = (authorizer_ctx.get("email") or "").strip().lower()
     _cors = {
         "Content-Type": "application/json",
         "Access-Control-Allow-Headers": "*",
@@ -277,5 +292,5 @@ def lambda_handler(event, context):
                 "Access-Control-Allow-Origin": "*",
                 "Access-Control-Allow-Methods": "*",
             },
-            'body': json.dumps(f"Error deleting last message: {e}")
+            'body': json.dumps("Error deleting last message")
         }

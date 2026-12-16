@@ -38,6 +38,13 @@ s3_client = boto3.client("s3")
 connection = None
 db_secret = None
 
+# Security review L11: verify the RDS Proxy's certificate and host name, not just
+# encrypt. The proxy presents an ACM certificate that chains to Amazon Trust
+# Services roots, which this system bundle (Amazon Linux 2023 Lambda image)
+# includes.
+RDS_PROXY_CA_BUNDLE = "/etc/pki/tls/certs/ca-bundle.crt"
+
+
 def get_secret():
     global db_secret
     if db_secret is None:
@@ -60,7 +67,8 @@ def connect_to_db():
                 'password': secret["password"],
                 'host': RDS_PROXY_ENDPOINT,
                 'port': secret["port"],
-                'sslmode': 'require'
+                'sslmode': 'verify-full',
+                'sslrootcert': RDS_PROXY_CA_BUNDLE,
             }
             connection_string = " ".join([f"{key}={value}" for key, value in connection_params.items()])
             connection = psycopg2.connect(connection_string)
@@ -183,6 +191,22 @@ def write_to_csv(data, course_id, instructor_email):
         raise
 
 
+def remove_local_file(file_path):
+    """Delete the CSV from /tmp once it is in S3 (or the job failed).
+
+    /tmp outlives the invocation in a warm container, so without this every
+    export of every course's student messages stayed on the worker's disk.
+    """
+    if not file_path:
+        return
+    try:
+        os.remove(file_path)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        logger.warning("Could not remove the local CSV copy", extra={"file_path": file_path})
+
+
 def upload_to_s3(file_path, course_id, instructor_email, file_name):
     """
     Uploads the file to S3 with the specified path.
@@ -270,13 +294,13 @@ def invoke_event_notification(request_id, message="Chat logs successfully upload
             response = client.post(APPSYNC_API_URL, headers=headers, content=body)
             response_data = response.json()
 
-            logger.info(f"RESPONSE: {response}")
+            logger.info("AppSync responded", extra={"status_code": response.status_code})
 
             if response.status_code != 200 or "errors" in response_data:
                 logger.error(f"Failed to send notification to AppSync: {response_data}")
                 raise Exception(f"Failed to send notification: {response_data}")
 
-            logger.info(f"Notification sent successfully: {response_data}")
+            logger.info("Notification sent successfully")
     except Exception as e:
         logger.error(f"Error invoking AppSync notification: {e}")
         raise
@@ -309,6 +333,7 @@ def handler(event, context):
         # Append request-scoped correlation keys
         logger.append_keys(course_id=course_id, request_id=request_id)
 
+        csv_path = None
         try:
             chat_logs = query_chat_logs(course_id)
             logger.info("Retrieved chat logs")
@@ -327,5 +352,7 @@ def handler(event, context):
             # Export button was left with no completion signal and no trace.
             logger.exception("Failed to process chat-log export message")
             raise
+        finally:
+            remove_local_file(csv_path)
 
     return {"statusCode": 200, "body": json.dumps({"message": "Processing completed successfully."})}

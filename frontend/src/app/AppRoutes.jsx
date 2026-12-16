@@ -17,8 +17,12 @@ import RouteError from "./RouteError"
 
 // Heavy/legacy screens are lazy so they stay out of the shell's initial chunk.
 const Login = lazy(() => import("@/features/auth/Login"))
-const StyleGuide = lazy(() => import("@/pages/dev/StyleGuide"))
-const Gallery = lazy(() => import("@/pages/dev/Gallery"))
+// Dev-only design pages. In a production build import.meta.env.DEV is false,
+// so these imports and routes are dropped and the pages aren't served without
+// sign-in (security review L5). The e2e suite runs against the dev server.
+const SHOW_DEV_PAGES = import.meta.env.DEV
+const StyleGuide = SHOW_DEV_PAGES ? lazy(() => import("@/pages/dev/StyleGuide")) : null
+const Gallery = SHOW_DEV_PAGES ? lazy(() => import("@/pages/dev/Gallery")) : null
 // Student slice (Phase 5)
 const StudentHome = lazy(() =>
   import("@/features/student/StudentHome").then((m) => ({ default: m.StudentHome }))
@@ -111,8 +115,8 @@ export const routes = createRoutesFromElements(
   <Route element={<RootLayout />} errorElement={<RouteError />}>
     {/* Public */}
     <Route path="/login" element={<Login />} />
-    <Route path="/style-guide" element={<StyleGuide />} />
-    <Route path="/gallery" element={<Gallery />} />
+    {SHOW_DEV_PAGES && <Route path="/style-guide" element={<StyleGuide />} />}
+    {SHOW_DEV_PAGES && <Route path="/gallery" element={<Gallery />} />}
 
     {/* Authenticated */}
     <Route element={<RequireAuth />}>

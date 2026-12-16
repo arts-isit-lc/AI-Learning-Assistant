@@ -23,6 +23,13 @@ from aws_lambda_powertools import Logger
 logger = Logger(service="multimodal-rag-status")
 
 
+# Security review L11: verify the RDS Proxy's certificate and host name, not just
+# encrypt. The proxy presents an ACM certificate that chains to Amazon Trust
+# Services roots, which this system bundle (Amazon Linux 2023 Lambda image)
+# includes.
+RDS_PROXY_CA_BUNDLE = "/etc/pki/tls/certs/ca-bundle.crt"
+
+
 def set_processing_status(file_id: str, status: str) -> None:
     """Update ``Module_Files.processing_status`` for a single file (best-effort).
 
@@ -97,7 +104,8 @@ def _update(sql: str, params: tuple, log_extra: dict) -> None:
             password=secret["password"],
             host=db_proxy_endpoint,
             port=secret["port"],
-            sslmode="require",
+            sslmode="verify-full",
+            sslrootcert=RDS_PROXY_CA_BUNDLE,
         )
         cur = conn.cursor()
         cur.execute(sql, params)

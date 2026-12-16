@@ -48,8 +48,10 @@ describe('S3 CORS configuration', () => {
       (n, { template }) => n + collectAllowedOrigins(template).length,
       0
     );
-    // 3 buckets in ApiGatewayStack + 1 in MultimodalRagStack = 4 CORS rules.
-    expect(total).toBeGreaterThanOrEqual(4);
+    // The chat-log bucket in ApiGatewayStack + the IR bucket in
+    // MultimodalRagStack. The two legacy buckets (embedding storage, data
+    // ingestion) have no browser CORS since the security review (L5).
+    expect(total).toBe(2);
   });
 
   test('no bucket allows all origins ("*")', () => {

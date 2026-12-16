@@ -63,7 +63,7 @@ export function ChatThread({
       )}
       {streamingText && <AIMessage content={streamingText} isStreaming />}
       {isTyping && !streamingText && <TypingIndicator />}
-      {retryError && !isTyping && <RetryBanner onRetry={onRetry} />}
+      {retryError && !isTyping && <RetryBanner onRetry={onRetry} message={retryError.message} />}
       <div ref={endRef} />
     </div>
   )

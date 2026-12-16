@@ -18,6 +18,13 @@ connection = None
 db_secret = None
 
 
+# Security review L11: verify the RDS Proxy's certificate and host name, not just
+# encrypt. The proxy presents an ACM certificate that chains to Amazon Trust
+# Services roots, which this system bundle (Amazon Linux 2023 Lambda image)
+# includes.
+RDS_PROXY_CA_BUNDLE = "/etc/pki/tls/certs/ca-bundle.crt"
+
+
 def get_secret():
     global db_secret
     if db_secret is None:
@@ -41,7 +48,8 @@ def connect_to_db():
             password=secret["password"],
             host=RDS_PROXY_ENDPOINT,
             port=secret["port"],
-            sslmode="require",
+            sslmode="verify-full",
+            sslrootcert=RDS_PROXY_CA_BUNDLE,
         )
     return connection
 
@@ -122,7 +130,7 @@ def lambda_handler(event, context):
                 Bucket=BUCKET,
                 Delete={'Objects': objects_to_delete}
             )
-            logger.info(f"Deleted objects: {delete_response}")
+            logger.info("Deleted module objects", extra={"deleted": len(delete_response.get("Deleted", []) or []), "errors": len(delete_response.get("Errors", []) or [])})
             return {
                 'statusCode': 200,
                 "headers": {
@@ -156,5 +164,5 @@ def lambda_handler(event, context):
                 "Access-Control-Allow-Origin": "*",
                 "Access-Control-Allow-Methods": "*",
             },
-            'body': json.dumps(f"Internal server error: {str(e)}")
+            'body': json.dumps("Internal server error")
         }

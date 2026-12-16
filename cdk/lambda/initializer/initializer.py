@@ -77,6 +77,45 @@ dbSecret = None
 connection = None
 
 
+# Security review L9: every Lambda now compares emails in lower case, so stored
+# addresses are lower-cased too. An address whose lower-case form already
+# belongs to another row is left alone: two accounts for one address need a
+# person to merge them. chatlogs_notifications.instructor_email follows through
+# its ON UPDATE CASCADE foreign key. Idempotent: later runs change nothing.
+_LOWERCASE_USER_EMAILS_SQL = """
+    UPDATE "Users" u
+    SET user_email = lower(btrim(u.user_email))
+    WHERE u.user_email <> lower(btrim(u.user_email))
+      AND (
+          SELECT count(*) FROM "Users" d
+          WHERE lower(btrim(d.user_email)) = lower(btrim(u.user_email))
+      ) = 1
+"""
+
+_EMAIL_COLLISIONS_SQL = """
+    SELECT count(*) FROM (
+        SELECT lower(btrim(user_email))
+        FROM "Users"
+        WHERE user_email IS NOT NULL
+        GROUP BY 1
+        HAVING count(*) > 1
+    ) AS collisions
+"""
+
+
+def _lowercase_user_emails(cursor):
+    """Lower-case stored user emails; report (but don't touch) collisions.
+
+    Logs counts only, never addresses. Find the collisions with the query in
+    docs/guides/securityGuide.md ("Email case").
+    """
+    cursor.execute(_LOWERCASE_USER_EMAILS_SQL)
+    changed = cursor.rowcount
+    cursor.execute(_EMAIL_COLLISIONS_SQL)
+    collisions = cursor.fetchone()[0]
+    print(f"Lower-cased {changed} user email(s); {collisions} address(es) have rows in more than one case and need a manual merge")
+
+
 def handler(event, context):
     global dbSecret, connection
     if dbSecret is None:
@@ -593,6 +632,11 @@ def handler(event, context):
             -- any legacy code-less rows don't collide with each other.
             CREATE UNIQUE INDEX IF NOT EXISTS ux_courses_access_code
             ON "Courses" (course_access_code);
+
+            -- The Cognito triggers match emails case-insensitively
+            -- (security review L9).
+            CREATE INDEX IF NOT EXISTS idx_users_email_lower
+            ON "Users" (lower(user_email));
         """
 
         #
@@ -601,6 +645,10 @@ def handler(event, context):
 
         # Execute table creation
         cursor.execute(sqlTableCreation)
+        connection.commit()
+
+        # Emails compare in lower case (security review L9).
+        _lowercase_user_emails(cursor)
         connection.commit()
 
         # Resolve app-user credentials from Secrets Manager (the source of truth):

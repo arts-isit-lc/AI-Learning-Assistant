@@ -22,11 +22,17 @@
  *   GET    /student/figure_url
  */
 const { initializeConnection } = require("./lib.js");
-const { verifyStudentAccess, verifyStudentOwnsSession } = require("./accessControl.js");
+const {
+  verifyStudentAccess,
+  verifyStudentOwnsSession,
+  studentCanUseCourse,
+} = require("./accessControl.js");
 const { parseUserAgent, getHeaderCaseInsensitive } = require("./userAgent.js");
 const { S3Client, GetObjectCommand } = require("@aws-sdk/client-s3");
 const { getSignedUrl } = require("@aws-sdk/s3-request-presigner");
 const { downloadOverrides } = require("./downloadOverrides.js");
+const { oversizedField } = require("./inputLimits.js");
+const { normalizeEmail, normalizeEmailParams } = require("./emails.js");
 const { DynamoDBClient } = require("@aws-sdk/client-dynamodb");
 const { DynamoDBDocumentClient, BatchGetCommand } = require("@aws-sdk/lib-dynamodb");
 
@@ -175,12 +181,33 @@ async function batchGetSessionStates(sessionIds, attributes) {
 // Most sessions read when verifying a module completion claim.
 const MODULE_SCORE_MAX_SESSIONS = 100;
 
+// Student routes that take a course_id. Before any of them runs, the caller must
+// be enrolled in that course and the course must be Active (an instructor
+// enrolment passes, for preview). Setting a course Inactive used to only hide it
+// from the course list (security review M1). Routes that resolve the course from
+// a session, file or figure apply the same rule in accessControl.js.
+const STUDENT_COURSE_SCOPED_ROUTES = new Set([
+  "GET /student/course_page",
+  "GET /student/course_progress",
+  "GET /student/module_progress",
+  "GET /student/module",
+  "POST /student/create_session",
+  "DELETE /student/delete_session",
+  "POST /student/update_module_score",
+  "GET /student/files",
+]);
+
 // SQL conneciton from global variable at lib.js
 let sqlConnection = global.sqlConnection;
 
 exports.handler = async (event) => {
+  const startedAt = Date.now();
   // OPT-1: Read email from authorizer context instead of calling Cognito AdminGetUser
-  const userEmailAttribute = event.requestContext.authorizer.email;
+  // Emails compare in lower case (security review L9): normalize the query
+  // string's email parameters and the authorizer's email before the identity
+  // guard below compares them.
+  normalizeEmailParams(event);
+  const userEmailAttribute = normalizeEmail(event.requestContext.authorizer.email);
   // Check for query string parameters
 
   const queryStringParams = event.queryStringParameters || {};
@@ -217,6 +244,14 @@ exports.handler = async (event) => {
     body: "",
   };
 
+  // Security review L10: refuse oversized text before any route runs.
+  const oversized = oversizedField(event);
+  if (oversized) {
+    response.statusCode = 400;
+    response.body = JSON.stringify({ error: `${oversized} is too long` });
+    return response;
+  }
+
   // Initialize the database connection if not already initialized
   if (!sqlConnection) {
     await initializeConnection(SM_DB_CREDENTIALS, RDS_PROXY_ENDPOINT);
@@ -231,6 +266,16 @@ exports.handler = async (event) => {
   let data;
   try {
     const pathData = event.httpMethod + " " + event.resource;
+
+    const scopedCourseId = event.queryStringParameters?.course_id;
+    if (STUDENT_COURSE_SCOPED_ROUTES.has(pathData) && scopedCourseId) {
+      if (!(await studentCanUseCourse(sqlConnection, userEmailAttribute, scopedCourseId))) {
+        response.statusCode = 403;
+        response.body = JSON.stringify({ error: "Access denied." });
+        return response;
+      }
+    }
+
     switch (pathData) {
       case "POST /student/create_user":
         if (event.queryStringParameters) {
@@ -1871,10 +1916,18 @@ exports.handler = async (event) => {
     }
   } catch (error) {
     response.statusCode = 400;
-    console.log(error);
-    response.body = JSON.stringify(error.message);
+    // Never return the error's own text: it can name tables, columns or
+    // types (e.g. Postgres "invalid input syntax for type uuid").
+    console.error(error);
+    response.body = JSON.stringify({ error: "Bad request" });
   }
-  console.log(response);
+  // Log the outcome only. Response bodies carry chat transcripts, names,
+  // emails, access codes and presigned URLs, so they never reach the logs.
+  console.log(JSON.stringify({
+    route: `${event.httpMethod} ${event.resource}`,
+    statusCode: response.statusCode,
+    durationMs: Date.now() - startedAt,
+  }));
 
   return response;
 };

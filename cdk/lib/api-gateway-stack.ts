@@ -48,7 +48,6 @@ export class ApiGatewayStack extends cdk.Stack {
   private readonly api: apigateway.SpecRestApi;
   public readonly appClient: cognito.UserPoolClient;
   public readonly userPool: cognito.UserPool;
-  public readonly identityPool: cognito.CfnIdentityPool;
   private readonly layerList: { [key: string]: LayerVersion };
   private eventApi: appsync.GraphqlApi;
   public readonly stageARN_APIGW: string;
@@ -61,7 +60,6 @@ export class ApiGatewayStack extends cdk.Stack {
   public getEndpointUrl = () => this.api.url;
   public getUserPoolId = () => this.userPool.userPoolId;
   public getUserPoolClientId = () => this.appClient.userPoolClientId;
-  public getIdentityPoolId = () => this.identityPool.ref;
   public getEventApiUrl = () => this.eventApi.graphqlUrl;
   public addLayer = (name: string, layer: LayerVersion) =>
     (this.layerList[name] = layer);
@@ -105,19 +103,8 @@ export class ApiGatewayStack extends cdk.Stack {
       `${id}-embeddingStorageBucket`,
       {
         blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL,
-        cors: [
-          {
-            allowedHeaders: ["*"],
-            allowedMethods: [
-              s3.HttpMethods.GET,
-              s3.HttpMethods.PUT,
-              s3.HttpMethods.HEAD,
-              s3.HttpMethods.POST,
-              s3.HttpMethods.DELETE,
-            ],
-            allowedOrigins: allowedOrigins,
-          },
-        ],
+        // No CORS: no browser reads or writes this legacy bucket
+        // (security review L5).
         // When deleting the stack, need to empty the Bucket and delete it manually
         removalPolicy: cdk.RemovalPolicy.RETAIN,
         enforceSSL: true,
@@ -214,13 +201,9 @@ export class ApiGatewayStack extends cdk.Stack {
       },
     });
 
-    this.messagesQueue.addToResourcePolicy(
-      new iam.PolicyStatement({
-        actions: ["sqs:SendMessage"],
-        principals: [new iam.ServicePrincipal("lambda.amazonaws.com")],
-        resources: [this.messagesQueue.queueArn],
-      })
-    );
+    // No queue resource policy: sqsFunction sends with its own role's
+    // sqs:SendMessage grant. A policy naming the Lambda service principal with
+    // no source condition granted nothing this app uses (security review L3).
 
     // Create Cognito user pool
 
@@ -287,10 +270,15 @@ export class ApiGatewayStack extends cdk.Stack {
     // Create app client
     this.appClient = this.userPool.addClient(`${id}-pool`, {
       userPoolClientName: userPoolName,
+      // Security review L5. The SPA signs in with SRP, so the password never
+      // leaves the browser. No CUSTOM_AUTH: the pool has no custom-challenge
+      // triggers. No USER_PASSWORD_AUTH: it sent the plain password to Cognito
+      // and made scripted password guessing simpler. ADMIN_USER_PASSWORD_AUTH
+      // needs AWS credentials (cognito-idp:AdminInitiateAuth), so the load test
+      // (docs/guides/scaling-chat-capacity.md) can still mint tokens.
       authFlows: {
-        userPassword: true,
-        custom: true,
         userSrp: true,
+        adminUserPassword: true,
       },
       // Session hardening: cap how long a session can live. Access/ID tokens
       // keep the 1h default; the refresh token drops from the Cognito default
@@ -307,22 +295,9 @@ export class ApiGatewayStack extends cdk.Stack {
       preventUserExistenceErrors: true,
     });
 
-    this.identityPool = new cognito.CfnIdentityPool(
-      this,
-      `${id}-identity-pool`,
-      {
-        // Security Hub Cognito.2. The SPA never uses guest identities: the
-        // Amplify config sets `allowGuestAccess: false`.
-        allowUnauthenticatedIdentities: false,
-        identityPoolName: `${id}-IdentityPool`,
-        cognitoIdentityProviders: [
-          {
-            clientId: this.appClient.userPoolClientId,
-            providerName: this.userPool.userPoolProviderName,
-          },
-        ],
-      }
-    );
+    // No identity pool (security review L5). The SPA never configured one, so
+    // it only handed every signed-in user AWS credentials for an unused role.
+    // The API authorizes with Lambda authorizers, not IAM.
 
     const secretsName = `${id}-AILA_Cognito_Secrets`;
 
@@ -337,21 +312,9 @@ export class ApiGatewayStack extends cdk.Stack {
           this.appClient.userPoolClientId
         ),
         VITE_AWS_REGION: cdk.SecretValue.unsafePlainText(this.region),
-        VITE_IDENTITY_POOL_ID: cdk.SecretValue.unsafePlainText(
-          this.identityPool.ref
-        ),
       },
       removalPolicy: cdk.RemovalPolicy.DESTROY,
     });
-
-    // Create roles and policies
-    const createPolicyStatement = (actions: string[], resources: string[]) => {
-      return new iam.PolicyStatement({
-        effect: iam.Effect.ALLOW,
-        actions: actions,
-        resources: resources,
-      });
-    };
 
     /**
      *
@@ -405,159 +368,27 @@ export class ApiGatewayStack extends cdk.Stack {
     this.stageARN_APIGW = this.api.deploymentStage.stageArn;
     this.apiGW_basedURL = this.api.urlForPath();
 
-    const studentRole = new iam.Role(this, `${id}-StudentRole`, {
-      assumedBy: new iam.FederatedPrincipal(
-        "cognito-identity.amazonaws.com",
-        {
-          StringEquals: {
-            "cognito-identity.amazonaws.com:aud": this.identityPool.ref,
-          },
-          "ForAnyValue:StringLike": {
-            "cognito-identity.amazonaws.com:amr": "authenticated",
-          },
-        },
-        "sts:AssumeRoleWithWebIdentity"
-      ),
-    });
-
-    studentRole.attachInlinePolicy(
-      new iam.Policy(this, `${id}-StudentPolicy`, {
-        statements: [
-          createPolicyStatement(
-            ["execute-api:Invoke"],
-            [
-              `arn:aws:execute-api:${this.region}:${this.account}:${this.api.restApiId}/*/*/student/*`,
-            ]
-          ),
-        ],
-      })
-    );
-
-    const instructorRole = new iam.Role(this, `${id}-InstructorRole`, {
-      assumedBy: new iam.FederatedPrincipal(
-        "cognito-identity.amazonaws.com",
-        {
-          StringEquals: {
-            "cognito-identity.amazonaws.com:aud": this.identityPool.ref,
-          },
-          "ForAnyValue:StringLike": {
-            "cognito-identity.amazonaws.com:amr": "authenticated",
-          },
-        },
-        "sts:AssumeRoleWithWebIdentity"
-      ),
-    });
-
-    instructorRole.attachInlinePolicy(
-      new iam.Policy(this, `${id}-InstructorPolicy`, {
-        statements: [
-          createPolicyStatement(
-            ["execute-api:Invoke"],
-            [
-              `arn:aws:execute-api:${this.region}:${this.account}:${this.api.restApiId}/*/*/instructor/*`,
-            ]
-          ),
-        ],
-      })
-    );
-
-    const adminRole = new iam.Role(this, `${id}-AdminRole`, {
-      assumedBy: new iam.FederatedPrincipal(
-        "cognito-identity.amazonaws.com",
-        {
-          StringEquals: {
-            "cognito-identity.amazonaws.com:aud": this.identityPool.ref,
-          },
-          "ForAnyValue:StringLike": {
-            "cognito-identity.amazonaws.com:amr": "authenticated",
-          },
-        },
-        "sts:AssumeRoleWithWebIdentity"
-      ),
-    });
-
-    adminRole.attachInlinePolicy(
-      new iam.Policy(this, `${id}-AdminPolicy`, {
-        statements: [
-          createPolicyStatement(
-            ["execute-api:Invoke"],
-            [
-              `arn:aws:execute-api:${this.region}:${this.account}:${this.api.restApiId}/*/*/admin/*`,
-              `arn:aws:execute-api:${this.region}:${this.account}:${this.api.restApiId}/*/*/instructor/*`,
-              `arn:aws:execute-api:${this.region}:${this.account}:${this.api.restApiId}/*/*/student/*`,
-            ]
-          ),
-        ],
-      })
-    );
-
-    const techAdminRole = new iam.Role(this, `${id}-TechAdminRole`, {
-      assumedBy: new iam.FederatedPrincipal(
-        "cognito-identity.amazonaws.com",
-        {
-          StringEquals: {
-            "cognito-identity.amazonaws.com:aud": this.identityPool.ref,
-          },
-          "ForAnyValue:StringLike": {
-            "cognito-identity.amazonaws.com:amr": "authenticated",
-          },
-        },
-        "sts:AssumeRoleWithWebIdentity"
-      ),
-    });
-
-    techAdminRole.attachInlinePolicy(
-      new iam.Policy(this, `${id}-TechAdminPolicy`, {
-        statements: [
-          createPolicyStatement(
-            ["execute-api:Invoke"],
-            [
-              `arn:aws:execute-api:${this.region}:${this.account}:${this.api.restApiId}/*`,
-            ]
-          ),
-        ],
-      })
-    );
-
-    // Create Cognito user pool groups
-    const studentGroup = new cognito.CfnUserPoolGroup(this, `${id}-StudentGroup`, {
+    // Cognito user pool groups. The authorizers read membership from the ID
+    // token's cognito:groups claim. Groups carry no IAM role: the role mapping
+    // was only for the removed identity pool (security review L5).
+    new cognito.CfnUserPoolGroup(this, `${id}-StudentGroup`, {
       groupName: "student",
       userPoolId: this.userPool.userPoolId,
-      roleArn: studentRole.roleArn,
     });
 
-    const instructorGroup = new cognito.CfnUserPoolGroup(
-      this,
-      `${id}-InstructorGroup`,
-      {
-        groupName: "instructor",
-        userPoolId: this.userPool.userPoolId,
-        roleArn: instructorRole.roleArn,
-      }
-    );
+    new cognito.CfnUserPoolGroup(this, `${id}-InstructorGroup`, {
+      groupName: "instructor",
+      userPoolId: this.userPool.userPoolId,
+    });
 
-    const adminGroup = new cognito.CfnUserPoolGroup(this, `${id}-AdminGroup`, {
+    new cognito.CfnUserPoolGroup(this, `${id}-AdminGroup`, {
       groupName: "admin",
       userPoolId: this.userPool.userPoolId,
-      roleArn: adminRole.roleArn,
     });
 
-    const techAdminGroup = new cognito.CfnUserPoolGroup(
-      this,
-      `${id}-TechAdminGroup`,
-      {
-        groupName: "techadmin",
-        userPoolId: this.userPool.userPoolId,
-        roleArn: techAdminRole.roleArn,
-      }
-    );
-
-    // Attach roles to the identity pool
-    new cognito.CfnIdentityPoolRoleAttachment(this, `${id}-IdentityPoolRoles`, {
-      identityPoolId: this.identityPool.ref,
-      roles: {
-        authenticated: studentRole.roleArn,
-      },
+    new cognito.CfnUserPoolGroup(this, `${id}-TechAdminGroup`, {
+      groupName: "techadmin",
+      userPoolId: this.userPool.userPoolId,
     });
 
     // Per-function-group IAM role for studentFunction and instructorFunction
@@ -758,12 +589,14 @@ export class ApiGatewayStack extends cdk.Stack {
       assumedBy: new iam.ServicePrincipal("lambda.amazonaws.com"),
     });
 
-    // Grant access to Secrets Manager scoped to secretPathTableCreator
+    // The app user (readwrite: row reads and writes only). The admin routes
+    // never change the schema, so they don't need the table creator's CREATE
+    // privilege (security review M5).
     adminLambdaRole.addToPolicy(
       new iam.PolicyStatement({
         effect: iam.Effect.ALLOW,
         actions: ["secretsmanager:GetSecretValue"],
-        resources: [db.secretPathTableCreator.secretArn],
+        resources: [db.secretPathUser.secretArn],
       })
     );
 
@@ -849,7 +682,7 @@ export class ApiGatewayStack extends cdk.Stack {
       logGroup: makeLogGroup(`${id}-adminFunction`),
       vpc: vpcStack.vpc,
       environment: {
-        SM_DB_CREDENTIALS: db.secretPathTableCreator.secretName,
+        SM_DB_CREDENTIALS: db.secretPathUser.secretName,
         RDS_PROXY_ENDPOINT: db.rdsProxyEndpoint,
         // duplicate_course copies raw course files within the IR bucket.
         BUCKET: ragStack.irBucket.bucketName,
@@ -946,12 +779,13 @@ export class ApiGatewayStack extends cdk.Stack {
       assumedBy: new iam.ServicePrincipal("lambda.amazonaws.com"),
     });
 
-    // Grant access to Secrets Manager scoped to secretPathTableCreator
+    // The app user: the triggers only read and write "Users" rows
+    // (security review M5).
     cognitoTriggerRole.addToPolicy(
       new iam.PolicyStatement({
         effect: iam.Effect.ALLOW,
         actions: ["secretsmanager:GetSecretValue"],
-        resources: [db.secretPathTableCreator.secretArn],
+        resources: [db.secretPathUser.secretArn],
       })
     );
 
@@ -1024,7 +858,7 @@ export class ApiGatewayStack extends cdk.Stack {
       tracing: lambda.Tracing.ACTIVE,
       logGroup: makeLogGroup(`${id}-addStudentOnSignUp`),
       environment: {
-        SM_DB_CREDENTIALS: db.secretPathTableCreator.secretName,
+        SM_DB_CREDENTIALS: db.secretPathUser.secretName,
         RDS_PROXY_ENDPOINT: db.rdsProxyEndpoint,
       },
       vpc: vpcStack.vpc,
@@ -1042,7 +876,7 @@ export class ApiGatewayStack extends cdk.Stack {
       tracing: lambda.Tracing.ACTIVE,
       logGroup: makeLogGroup(`${id}-adjustUserRoles-v9`),
       environment: {
-        SM_DB_CREDENTIALS: db.secretPathTableCreator.secretName,
+        SM_DB_CREDENTIALS: db.secretPathUser.secretName,
         RDS_PROXY_ENDPOINT: db.rdsProxyEndpoint,
       },
       vpc: vpcStack.vpc,
@@ -1071,6 +905,12 @@ export class ApiGatewayStack extends cdk.Stack {
       value: this.userPool.userPoolId,
       description: "The ID of the Cognito User Pool",
     });
+
+    // API Gateway invokes a Lambda authorizer as
+    // arn:aws:execute-api:<region>:<account>:<api-id>/authorizers/<authorizer-id>.
+    // Scoping the permission to this API stops any other API Gateway (in any
+    // account) from invoking the authorizers (security review L3).
+    const authorizerSourceArn = `arn:aws:execute-api:${this.region}:${this.account}:${this.api.restApiId}/authorizers/*`;
 
     // Per-function-group IAM role for authorizer functions (no VPC access needed)
     const authorizerRole = new iam.Role(this, `${id}-authorizerRole`, {
@@ -1142,9 +982,11 @@ export class ApiGatewayStack extends cdk.Stack {
     );
 
     // Add the permission to the Lambda function's policy to allow API Gateway access
-    authorizationFunction.grantInvoke(
-      new iam.ServicePrincipal("apigateway.amazonaws.com")
-    );
+    authorizationFunction.addPermission("AllowApiGatewayAuthorizerInvoke", {
+      principal: new iam.ServicePrincipal("apigateway.amazonaws.com"),
+      action: "lambda:InvokeFunction",
+      sourceArn: authorizerSourceArn,
+    });
 
     // Change Logical ID to match the one decleared in YAML file of Open API
     const apiGW_authorizationFunction = authorizationFunction.node
@@ -1176,9 +1018,11 @@ export class ApiGatewayStack extends cdk.Stack {
     );
 
     // Add the permission to the Lambda function's policy to allow API Gateway access
-    authorizationFunction_student.grantInvoke(
-      new iam.ServicePrincipal("apigateway.amazonaws.com")
-    );
+    authorizationFunction_student.addPermission("AllowApiGatewayAuthorizerInvoke", {
+      principal: new iam.ServicePrincipal("apigateway.amazonaws.com"),
+      action: "lambda:InvokeFunction",
+      sourceArn: authorizerSourceArn,
+    });
 
     // Change Logical ID to match the one decleared in YAML file of Open API
     const apiGW_authorizationFunction_student = authorizationFunction_student
@@ -1212,9 +1056,11 @@ export class ApiGatewayStack extends cdk.Stack {
     );
 
     // Add the permission to the Lambda function's policy to allow API Gateway access
-    authorizationFunction_instructor.grantInvoke(
-      new iam.ServicePrincipal("apigateway.amazonaws.com")
-    );
+    authorizationFunction_instructor.addPermission("AllowApiGatewayAuthorizerInvoke", {
+      principal: new iam.ServicePrincipal("apigateway.amazonaws.com"),
+      action: "lambda:InvokeFunction",
+      sourceArn: authorizerSourceArn,
+    });
 
     // Change Logical ID to match the one decleared in YAML file of Open API
     const apiGW_authorizationFunction_instructor =
@@ -1375,21 +1221,10 @@ export class ApiGatewayStack extends cdk.Stack {
     });
 
     // Create S3 Bucket to handle documents for each course
+    // Legacy (pre-V2) upload bucket. Only instructorFunction's cleanup_module
+    // touches it, server-side, so it has no browser CORS (security review L5).
     const dataIngestionBucket = new s3.Bucket(this, `${id}-DataIngestionBucket`, {
       blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL,
-      cors: [
-        {
-          allowedHeaders: ["*"],
-          allowedMethods: [
-            s3.HttpMethods.GET,
-            s3.HttpMethods.PUT,
-            s3.HttpMethods.HEAD,
-            s3.HttpMethods.POST,
-            s3.HttpMethods.DELETE,
-          ],
-          allowedOrigins: allowedOrigins,
-        },
-      ],
       // When deleting the stack, need to empty the Bucket and delete it manually
       removalPolicy: cdk.RemovalPolicy.RETAIN,
       enforceSSL: true,
@@ -1417,7 +1252,9 @@ export class ApiGatewayStack extends cdk.Stack {
         environment: {
           BUCKET: ragStack.irBucket.bucketName,
           REGION: this.region,
-          SM_DB_CREDENTIALS: db.secretPathAdminName,
+          // The app user, not the RDS master: this serves an API route and
+          // only reads access rows and writes Module_Files (security review M5).
+          SM_DB_CREDENTIALS: db.secretPathUser.secretName,
           RDS_PROXY_ENDPOINT: db.rdsProxyEndpoint,
         },
         functionName: `${id}-GeneratePreSignedURLFunc`,
@@ -1460,14 +1297,12 @@ export class ApiGatewayStack extends cdk.Stack {
       })
     );
 
-    // SecretsManager access for DB credentials (scoped to specific secret)
+    // SecretsManager access for DB credentials (the app user's secret only)
     generatePreSignedURL.addToRolePolicy(
       new iam.PolicyStatement({
         effect: iam.Effect.ALLOW,
         actions: ["secretsmanager:GetSecretValue"],
-        resources: [
-          `arn:aws:secretsmanager:${this.region}:${this.account}:secret:${db.secretPathAdminName}-*`,
-        ],
+        resources: [db.secretPathUser.secretArn],
       })
     );
 
@@ -1531,13 +1366,12 @@ export class ApiGatewayStack extends cdk.Stack {
       ],
     }));
 
-    // SecretsManager (scoped to DB admin secret)
+    // SecretsManager: the app user's secret. Cleanup only deletes rows; the
+    // master user is kept for the initializer alone (security review M5).
     orphanCleanupRole.addToPolicy(new iam.PolicyStatement({
       effect: iam.Effect.ALLOW,
       actions: ['secretsmanager:GetSecretValue'],
-      resources: [
-        `arn:aws:secretsmanager:${this.region}:${this.account}:secret:${db.secretPathAdminName}-*`,
-      ],
+      resources: [db.secretPathUser.secretArn],
     }));
 
     // EC2 VPC networking (resource '*' required by AWS for ENI operations)
@@ -1586,7 +1420,7 @@ export class ApiGatewayStack extends cdk.Stack {
       role: orphanCleanupRole,
       layers: [powertoolsLayer, psycopgLayer],
       environment: {
-        SM_DB_CREDENTIALS: db.secretPathAdminName,
+        SM_DB_CREDENTIALS: db.secretPathUser.secretName,
         RDS_PROXY_ENDPOINT: db.rdsProxyEndpoint,
         // V2 files live in the irBucket (see generatePreSignedURL/getFilesFunction).
         BUCKET: ragStack.irBucket.bucketName,
@@ -2105,8 +1939,8 @@ export class ApiGatewayStack extends cdk.Stack {
       code: appsync.Code.fromAsset("./graphql/resolvers/onChatChunk.js"),
     });
 
-    // Add permission to allow main.py Lambda to invoke eventNotification Lambda
-    notificationFunction.grantInvoke(new iam.ServicePrincipal("lambda.amazonaws.com"));
+    // Only AppSync invokes the notification Lambda (permission above). The old
+    // grant to the Lambda service principal served the removed V1 chatbot.
 
     // Override the Logical ID of the Lambdas Function to get ARN in OpenAPI
     const cfnNotificationFunction = notificationFunction.node
@@ -2248,6 +2082,12 @@ export class ApiGatewayStack extends cdk.Stack {
         lifecycleRules: [
           {
             abortIncompleteMultipartUploadAfter: Duration.days(1),
+          },
+          {
+            // Each export holds every student message in a course. Instructors
+            // can export again at any time, so copies don't need to outlive a
+            // month (security review L8).
+            expiration: Duration.days(30),
           },
         ],
       }

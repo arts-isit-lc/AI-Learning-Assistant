@@ -92,6 +92,13 @@ document_summary_gen = DocumentSummaryGenerator(bedrock_client=bedrock_client)
 # ---------------------------------------------------------------------------
 
 
+# Security review L11: verify the RDS Proxy's certificate and host name, not just
+# encrypt. The proxy presents an ACM certificate that chains to Amazon Trust
+# Services roots, which this system bundle (Amazon Linux 2023 Lambda image)
+# includes.
+RDS_PROXY_CA_BUNDLE = "/etc/pki/tls/certs/ca-bundle.crt"
+
+
 @logger.inject_lambda_context(clear_state=True)
 def handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
     """Enrichment Lambda handler — processes SQS messages from ingestion.
@@ -563,7 +570,8 @@ def _module_is_deleting_or_missing(module_id: str) -> bool:
             password=secret["password"],
             host=db_proxy_endpoint,
             port=secret["port"],
-            sslmode="require",
+            sslmode="verify-full",
+            sslrootcert=RDS_PROXY_CA_BUNDLE,
         )
         cur = conn.cursor()
         cur.execute(
@@ -725,7 +733,8 @@ def _store_in_pgvector(
             password=secret["password"],
             host=db_proxy_endpoint,
             port=secret["port"],
-            sslmode="require",
+            sslmode="verify-full",
+            sslrootcert=RDS_PROXY_CA_BUNDLE,
         )
         cur = conn.cursor()
 
@@ -843,7 +852,8 @@ def _update_processing_status(file_id: str, module_id: str, chunk_count: int) ->
             password=secret["password"],
             host=db_proxy_endpoint,
             port=secret["port"],
-            sslmode="require",
+            sslmode="verify-full",
+            sslrootcert=RDS_PROXY_CA_BUNDLE,
         )
         cur = conn.cursor()
         # Match on the canonical UUID primary key. Before the cross-module-file-
@@ -1058,7 +1068,8 @@ Document text:
             password=secret["password"],
             host=db_proxy_endpoint,
             port=secret["port"],
-            sslmode="require",
+            sslmode="verify-full",
+            sslrootcert=RDS_PROXY_CA_BUNDLE,
         )
         cur = conn.cursor()
 

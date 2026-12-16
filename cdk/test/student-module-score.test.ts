@@ -69,6 +69,13 @@ jest.mock("../lambda/lib/lib.js", () => ({
   }),
 }));
 
+// The Active-course guard (security review M1) is covered in
+// student-inactive-course.test.ts; allowed here.
+jest.mock("../lambda/lib/accessControl.js", () => ({
+  ...jest.requireActual("../lambda/lib/accessControl.js"),
+  studentCanUseCourse: jest.fn(async () => true),
+}));
+
 jest.mock(
   "@aws-sdk/client-s3",
   () => ({ S3Client: class {}, GetObjectCommand: class {} }),

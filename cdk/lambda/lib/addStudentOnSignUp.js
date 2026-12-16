@@ -1,5 +1,9 @@
 const { initializeConnection } = require("./lib.js");
-const { CognitoIdentityProviderClient, AdminAddUserToGroupCommand } = require("@aws-sdk/client-cognito-identity-provider");
+const {
+  CognitoIdentityProviderClient,
+  AdminAddUserToGroupCommand,
+  AdminListGroupsForUserCommand,
+} = require("@aws-sdk/client-cognito-identity-provider");
 
 const { SM_DB_CREDENTIALS, RDS_PROXY_ENDPOINT } = process.env;
 let sqlConnection = global.sqlConnection;
@@ -38,7 +42,9 @@ exports.handler = async (event) => {
   }
 
   const { userName, userPoolId } = event;
-  const email = event.request.userAttributes.email;
+  // Stored and compared in lower case (security review L9); the attribute keeps
+  // whatever case the user typed at sign-up.
+  const email = String(event.request.userAttributes.email || "").trim().toLowerCase();
   // Names are carried from signup via Cognito standard attributes. They may be
   // absent (e.g. admin-created users, forgot-password confirmations) — that's
   // fine, the row is still created with NULL names.
@@ -53,16 +59,25 @@ exports.handler = async (event) => {
   //    failure never blocks the Cognito group assignment below or confirmation.
   try {
     const dbUser = await sqlConnection`
-      SELECT roles FROM "Users" WHERE user_email = ${email};
+      SELECT roles FROM "Users" WHERE lower(user_email) = ${email};
     `;
+    // Only the two self-service roles come from the database. A stale row can
+    // carry "admin" (e.g. an admin whose Cognito account was deleted signs up
+    // again); admin is granted in Cognito only, never copied from the row.
+    // adjustUserRoles follows the same rule and drops a DB admin role that
+    // Cognito doesn't hold.
     const dbRoles = dbUser[0]?.roles || [];
-    if (dbRoles.length > 0) {
-      role = dbRoles[0];
+    if (dbRoles.includes("instructor")) {
+      role = "instructor";
     }
 
     await sqlConnection`
       INSERT INTO "Users" (user_email, username, first_name, last_name, preferred_name, time_account_created, roles, last_sign_in)
-      VALUES (${email}, ${email}, ${givenName}, ${familyName}, ${givenName}, CURRENT_TIMESTAMP, ARRAY[${role}], CURRENT_TIMESTAMP)
+      SELECT ${email}, ${email}, ${givenName}, ${familyName}, ${givenName}, CURRENT_TIMESTAMP, ARRAY[${role}], CURRENT_TIMESTAMP
+      -- Case-insensitive (security review L9): until the initializer has
+      -- lower-cased stored addresses, a row may exist in another case. Never
+      -- add a second row for the same address.
+      WHERE NOT EXISTS (SELECT 1 FROM "Users" WHERE lower(user_email) = ${email})
       ON CONFLICT (user_email) DO NOTHING;
     `;
   } catch (err) {
@@ -71,6 +86,18 @@ exports.handler = async (event) => {
 
   // 2. Add the user to the Cognito group matching their role.
   try {
+    // PostConfirmation also fires when a password reset is confirmed. An
+    // account that already has a group keeps it: adding "student" to an admin
+    // would change what the app shows them. One with no group (an earlier
+    // assignment failed) still gets one, as before.
+    if (event.triggerSource === "PostConfirmation_ConfirmForgotPassword") {
+      const current = await client.send(
+        new AdminListGroupsForUserCommand({ UserPoolId: userPoolId, Username: userName })
+      );
+      if ((current.Groups || []).length > 0) {
+        return event;
+      }
+    }
     const addUserToGroupCommand = new AdminAddUserToGroupCommand({
       UserPoolId: userPoolId,
       Username: userName,

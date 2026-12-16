@@ -307,12 +307,12 @@ lambdaRole.addToPolicy(
 ```
 
 #### SQS Queue Security (Lambda-Only Access):
-```
-messagesQueue.addToResourcePolicy(
+Only `sqsFunction` sends to the chat-log export queue, through its own role's `sqs:SendMessage` grant on the queue ARN. The queue has no resource policy. An earlier one granted the Lambda service principal with no source condition, which this app never used (security review L3, December 2026).
+```typescript
+sqsLambdaRole.addToPolicy(
   new iam.PolicyStatement({
     actions: ["sqs:SendMessage"],
-    principals: [new iam.ServicePrincipal("lambda.amazonaws.com")],
-    resources: [messagesQueue.queueArn],
+    resources: [this.messagesQueue.queueArn],
   })
 );
 ```
@@ -352,16 +352,6 @@ lambdaRole.addToPolicy(
 ```
 
 
-#### SQS Queue Security (Lambda-Only Access):
-```typescript 
-messagesQueue.addToResourcePolicy(
-  new iam.PolicyStatement({
-    actions: ["sqs:SendMessage"],
-    principals: [new iam.ServicePrincipal("lambda.amazonaws.com")],
-    resources: [messagesQueue.queueArn],
-  })
-);
-```
 
 ### 8.3 Lambda Function Access & Invocation
 
@@ -532,3 +522,45 @@ Amazon Elastic Container Registry (ECR) provides a secure, scalable private cont
 - Enable image scanning on push to detect vulnerabilities and remediate issues 
 - Regularly review ECR logs in **AWS CloudTrail** to identify suspicious or unauthorized access attempts
 - Implement **lifecycle policies** to retain only the most recent, patched images for better security and cost efficiency
+
+## 15. Application Security Controls
+
+Controls added after the December 2026 security review. The review and its status are tracked in the "AI Learning Assistant security audit" document.
+
+### 15.1 Inactive courses
+Setting a course to Inactive (`Courses.course_student_access = FALSE`) cuts its students off. Every student check (the shared helpers in `cdk/lambda/lib/accessControl.js`, the chatbot's access query, and the last-message delete) requires an Active course. The one exception is the course's own instructors, so they can preview the student view while building it. Enrolments are kept, so setting the course Active again restores access.
+
+### 15.2 Chat turn limit
+The chatbot allows each user 100 turns per clock hour (`CHAT_TURNS_PER_HOUR`), counted in the `chatRateLimitTable` DynamoDB table. Over the limit it returns 429 before any model call, and the chat shows when the student can continue. Ten refusals in five minutes trigger the `AILA-<env>-Chat-RateLimit` alarm on the Critical topic. The alarm text explains how to find the user. In prod the chatbot also has reserved concurrency of 200, so chat can't use up the account's Lambda concurrency.
+
+### 15.3 Database users
+Request-path Lambdas, the admin Lambda, the Cognito triggers and orphan cleanup all connect as the `readwrite` app user, which can only read and write rows. The table-creator and master credentials are used only by the database initializer. Connections to the RDS Proxy verify its certificate and host name (`sslmode=verify-full` with the Lambda image's CA bundle in Python, `ssl: 'verify-full'` in Node). The initializer connects to the instance directly and still uses `require`.
+
+### 15.4 Offboarding staff
+Admin access is granted in Cognito only. The post-confirmation trigger never copies `admin` from a database row, and the post-authentication trigger removes a database `admin` role that Cognito doesn't hold. To remove a staff member:
+1. In the app, lower the instructor (this deletes their instructor enrolments), or remove them from the admin group in the Cognito console.
+2. Disable or delete their Cognito user.
+3. If they must not return as a student either, delete their `Users` row. If they sign up again with the same address, they come back as a student, or as an instructor if the row still says so.
+
+### 15.5 Email case
+Emails are compared in lower case everywhere: the authorizers pass a lower-case email, and every Lambda lower-cases the emails it receives. The initializer lower-cases stored addresses on each run. It skips any address that already has a row in another case, and logs how many it skipped. The user pool itself stays case-sensitive, because that setting can't change on an existing pool.
+
+To find addresses that need a manual merge, run this read-only query (for example through the SSM tunnel in `data_export.md`):
+```sql
+SELECT lower(btrim(user_email)) AS address, array_agg(user_email) AS stored_as
+FROM "Users"
+WHERE user_email IS NOT NULL
+GROUP BY 1
+HAVING count(*) > 1;
+```
+To count the rows the initializer will lower-case:
+```sql
+SELECT count(*) FROM "Users" WHERE user_email <> lower(btrim(user_email));
+```
+
+### 15.6 Uploads
+Instructors upload with a presigned POST whose policy caps the file at 200 MB (the ingestion limit) and pins its content type. The S3 key is built from the canonical course, module and file ids, never from the file name. The IR bucket allows browser GET, HEAD and POST only.
+
+### 15.7 Accepted: API CORS
+API Gateway and the Lambdas answer with `Access-Control-Allow-Origin: *`. The app authenticates with a bearer token from `sessionStorage`, not a cookie, so another site's script can't act as a signed-in user. Restricting origins would mean templating 78 mock preflight responses. S3 buckets do restrict origins (`cdk/lib/constants/cors.ts`).
+

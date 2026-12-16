@@ -98,6 +98,8 @@ jest.mock("../lambda/lib/lib.js", () => ({
 jest.mock("../lambda/lib/accessControl.js", () => ({
   verifyStudentAccess: jest.fn(),
   verifyStudentOwnsSession: jest.fn(),
+  // The Active-course guard (security review M1); allowed here.
+  studentCanUseCourse: jest.fn(async () => true),
 }));
 
 // The Node 24 Lambda runtime provides the AWS SDK; it is not installed under

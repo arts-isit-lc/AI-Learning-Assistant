@@ -62,3 +62,25 @@ def test_query_scoped_by_session_and_email():
     assert '"Student_Modules"' in sql
     assert '"Enrolments"' in sql
     assert '"Users"' in sql
+
+
+def test_ownership_check_requires_an_active_course_or_an_instructor():
+    """Security review M1: an Inactive course cuts its students off here too."""
+    import deleteLastMessage as dlm
+
+    class Cursor:
+        def execute(self, sql, params):
+            self.sql = " ".join(sql.split())
+            self.params = params
+
+        def fetchone(self):
+            return None
+
+    cursor = Cursor()
+    assert dlm.verify_session_ownership(cursor, "s1", "a@ubc.ca") is False
+    assert 'JOIN "Courses" c ON c.course_id = e.course_id' in cursor.sql
+    assert (
+        "(c.course_student_access = TRUE OR (e.enrolment_type = 'instructor' "
+        "AND e.access_enabled IS NOT FALSE))"
+    ) in cursor.sql
+    assert cursor.params == ("s1", "a@ubc.ca")

@@ -54,10 +54,14 @@ _CORS_HEADERS = {
 
 
 def caller_email(event) -> str:
-    """The email the API Gateway authorizer proved, or "" if absent."""
+    """The email the API Gateway authorizer proved, lower-cased, or "" if absent.
+
+    Emails compare in lower case everywhere (security review L9); the
+    authorizers already lower-case it, and this keeps the layer safe on its own.
+    """
     request_context = (event or {}).get("requestContext") or {}
     authorizer = request_context.get("authorizer") or {}
-    return authorizer.get("email") or ""
+    return (authorizer.get("email") or "").strip().lower()
 
 
 def _canonical_uuid(value) -> str | None:

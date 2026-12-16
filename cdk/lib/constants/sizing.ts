@@ -51,6 +51,14 @@ export interface EnvironmentSizing {
    * while P2.2 is blocked), which chat already depends on for AppSync.
    */
   readonly interfaceEndpoints: boolean;
+  /**
+   * Reserved concurrency for the chatbot (security review M3), so a burst of
+   * chat turns can't take the whole account's Lambda concurrency from every
+   * other function. 200 concurrent turns of about 9 s is roughly 1,300 turns a
+   * minute, above the Sonnet quota's ceiling (docs/guides/scaling-chat-capacity.md).
+   * Undefined = no reservation (dev, whose account limit is unknown).
+   */
+  readonly chatbotReservedConcurrency?: number;
 }
 
 /**
@@ -130,6 +138,7 @@ const SIZING: Record<'dev' | 'prod', EnvironmentSizing> = {
     nat: 'gateway',
     natInstanceType: 't4g.micro',
     interfaceEndpoints: true,
+    chatbotReservedConcurrency: 200,
   },
 };
 

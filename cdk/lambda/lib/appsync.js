@@ -54,7 +54,8 @@ exports.handler = async (event) => {
 
     return {
       isAuthorized: true,
-      resolverContext: { userId: payload.sub, email: payload.email },
+      // Lower-case, as in the API Gateway authorizers (security review L9).
+      resolverContext: { userId: payload.sub, email: String(payload.email || "").trim().toLowerCase() },
       ttlOverride: Math.min(MAX_CACHE_SECONDS, secondsLeft),
     };
   } catch (err) {

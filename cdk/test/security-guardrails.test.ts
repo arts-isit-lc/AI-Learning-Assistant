@@ -46,6 +46,55 @@ describe("Lambdas never log their whole event", () => {
   });
 });
 
+// Security review M4: the request Lambdas logged every response body, so chat
+// transcripts, names, emails, access codes and presigned URLs reached CloudWatch.
+describe("Lambdas never log response bodies or query results", () => {
+  const RESPONSE_DUMPS: Array<[string, RegExp]> = [
+    ["console.log of the response", /console\.(log|info|debug)\(\s*(response|response\.body)\s*\)/],
+    ["JSON.stringify(response)", /console\.(log|info|debug)\(\s*JSON\.stringify\(\s*response\s*\)/],
+    ["admin query results", /console\.log\(\s*(newCourse|modulesResult|studentModuleInsertions|enrolment_id)\s*\)/],
+    ["Python response logged in an f-string", /logger\.(info|debug)\(f"[^"]*\{(response|response_data|delete_response)\}/],
+  ];
+
+  const files = sourceFiles(LAMBDA_DIR).concat(
+    sourceFiles(path.join(__dirname, "..", "sqsTrigger", "src"))
+  );
+
+  it.each(RESPONSE_DUMPS)("no %s", (_label, pattern) => {
+    const offenders = files.filter((f) => pattern.test(fs.readFileSync(f, "utf8")));
+    expect(offenders.map((f) => path.relative(path.join(__dirname, ".."), f))).toEqual([]);
+  });
+});
+
+// Security review L11: connections to the RDS Proxy verify its certificate and
+// host name. "require" only encrypts. The initializer is the one exception: it
+// connects straight to the instance, whose RDS CA isn't in the system bundle.
+describe("database connections verify the proxy's certificate", () => {
+  const ROOT = path.join(__dirname, "..");
+  const files = [
+    ...sourceFiles(LAMBDA_DIR),
+    ...sourceFiles(path.join(ROOT, "sqsTrigger", "src")),
+    ...sourceFiles(path.join(ROOT, "chatbot_v2", "src")),
+    ...sourceFiles(path.join(ROOT, "multimodal_rag_v2")),
+  ].filter((f) => !f.includes(`${path.sep}initializer${path.sep}`) && !f.includes("eval_harness"));
+
+  it("no connection only encrypts (sslmode=require / ssl: 'require')", () => {
+    const pattern = /sslmode\s*=\s*["']?require\b|['"]sslmode['"]\s*:\s*['"]require['"]|\bssl:\s*['"]require['"]/;
+    const offenders = files.filter((f) => pattern.test(fs.readFileSync(f, "utf8")));
+    expect(offenders.map((f) => path.relative(ROOT, f))).toEqual([]);
+  });
+
+  it("every Python file that sets sslmode uses verify-full with the CA bundle", () => {
+    const python = files.filter((f) => f.endsWith(".py") && /sslmode/.test(fs.readFileSync(f, "utf8")));
+    expect(python.length).toBeGreaterThanOrEqual(12);
+    for (const f of python) {
+      const src = fs.readFileSync(f, "utf8");
+      expect({ file: path.relative(ROOT, f), ok: /verify-full/.test(src) && /RDS_PROXY_CA_BUNDLE = "\/etc\/pki\/tls\/certs\/ca-bundle\.crt"/.test(src) })
+        .toEqual({ file: path.relative(ROOT, f), ok: true });
+    }
+  });
+});
+
 describe("Course access codes use a CSPRNG", () => {
   function functionBody(file: string, name: string): string {
     const src = fs.readFileSync(file, "utf8");

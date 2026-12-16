@@ -21,6 +21,13 @@ connection = None
 db_secret = None
 
 
+# Security review L11: verify the RDS Proxy's certificate and host name, not just
+# encrypt. The proxy presents an ACM certificate that chains to Amazon Trust
+# Services roots, which this system bundle (Amazon Linux 2023 Lambda image)
+# includes.
+RDS_PROXY_CA_BUNDLE = "/etc/pki/tls/certs/ca-bundle.crt"
+
+
 def get_secret():
     global db_secret
     if db_secret is None:
@@ -44,7 +51,8 @@ def connect_to_db():
             password=secret["password"],
             host=RDS_PROXY_ENDPOINT,
             port=secret["port"],
-            sslmode="require",
+            sslmode="verify-full",
+            sslrootcert=RDS_PROXY_CA_BUNDLE,
         )
     return connection
 
@@ -122,7 +130,7 @@ def lambda_handler(event, context):
     # from the query string. The caller must also still teach the course, so an
     # instructor whose access was removed can't download earlier exports.
     caller = caller_email(event)
-    if caller and instructor_email != caller:
+    if caller and instructor_email.strip().lower() != caller:
         logger.warning("instructor_email does not match the caller", extra={"course_id": course_id})
         return denied_response(403)
     try:

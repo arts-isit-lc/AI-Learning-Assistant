@@ -99,6 +99,13 @@ _hybrid_search_engine: HybridSearchEngine | None = None
 _context_builder = ContextBuilder()  # initialized without sibling_store at import time
 
 
+# Security review L11: verify the RDS Proxy's certificate and host name, not just
+# encrypt. The proxy presents an ACM certificate that chains to Amazon Trust
+# Services roots, which this system bundle (Amazon Linux 2023 Lambda image)
+# includes.
+RDS_PROXY_CA_BUNDLE = "/etc/pki/tls/certs/ca-bundle.crt"
+
+
 def _get_db_connection():
     """Get a database connection for direct figure reference lookups.
 
@@ -120,7 +127,8 @@ def _get_db_connection():
             dbname=secret.get("dbname", "aila"),
             user=secret.get("username"),
             password=secret.get("password"),
-            sslmode="require",
+            sslmode="verify-full",
+            sslrootcert=RDS_PROXY_CA_BUNDLE,
             connect_timeout=10,
         )
     except Exception:
@@ -937,7 +945,7 @@ def _append_metadata_filter(
 class _PgvectorStore:
     """pgvector-backed vector similarity search.
 
-    Connects to RDS via Proxy with sslmode=require.
+    Connects to RDS via Proxy with sslmode=verify-full.
     Implements VectorStoreProtocol.
     """
 
@@ -961,7 +969,8 @@ class _PgvectorStore:
                 dbname=secret.get("dbname", "aila"),
                 user=secret.get("username"),
                 password=secret.get("password"),
-                sslmode="require",
+                sslmode="verify-full",
+                sslrootcert=RDS_PROXY_CA_BUNDLE,
                 connect_timeout=10,
             )
         return self._connection
@@ -1065,7 +1074,8 @@ class _BM25Store:
                 dbname=secret.get("dbname", "aila"),
                 user=secret.get("username"),
                 password=secret.get("password"),
-                sslmode="require",
+                sslmode="verify-full",
+                sslrootcert=RDS_PROXY_CA_BUNDLE,
                 connect_timeout=10,
             )
         return self._connection
@@ -1176,7 +1186,8 @@ class _SiblingStore:
                 dbname=secret.get("dbname", "aila"),
                 user=secret.get("username"),
                 password=secret.get("password"),
-                sslmode="require",
+                sslmode="verify-full",
+                sslrootcert=RDS_PROXY_CA_BUNDLE,
                 connect_timeout=10,
             )
         return self._connection

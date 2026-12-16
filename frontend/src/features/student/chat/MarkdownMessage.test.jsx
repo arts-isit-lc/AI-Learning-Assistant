@@ -32,6 +32,23 @@ describe("MarkdownMessage", () => {
   })
 })
 
+describe("MarkdownMessage images (security review L2)", () => {
+  it("never renders an image from model output, keeping its alt text", () => {
+    const { container } = render(
+      <MarkdownMessage content={"See ![a diagram](https://attacker.example/x.png?q=secret) here"} />
+    )
+    expect(container.querySelector("img")).toBeNull()
+    expect(container.innerHTML).not.toContain("attacker.example")
+    expect(screen.getByText("a diagram")).toBeInTheDocument()
+  })
+
+  it("renders nothing for an image with no alt text", () => {
+    const { container } = render(<MarkdownMessage content={"![](https://attacker.example/x.png)"} />)
+    expect(container.querySelector("img")).toBeNull()
+    expect(container.innerHTML).not.toContain("attacker.example")
+  })
+})
+
 describe("MarkdownMessage math rendering", () => {
   // rehype-katex and remark-math are forced onto the app's KaTeX 0.18 by an
   // npm override (KaTeX < 0.18.2 has GHSA-238p-pmpm-9mq7; CLAUDE_HISTORY.md,
