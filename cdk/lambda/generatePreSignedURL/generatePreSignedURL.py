@@ -105,7 +105,8 @@ def update_file_record_filepath(file_id, filepath):
         raise
 
 
-@logger.inject_lambda_context(log_event=True)
+# No log_event: the event's headers carry the caller's bearer token.
+@logger.inject_lambda_context
 def lambda_handler(event, context):
     # Use .get() to safely extract query string parameters
     query_params = event.get("queryStringParameters", {})

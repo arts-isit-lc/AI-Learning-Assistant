@@ -87,6 +87,12 @@ describe('Cognito Security', () => {
    * next sign-in. If any of these is dropped, the orphaned-user bug (Confirmed in
    * Cognito, absent from the DB) can return.
    */
+  test('the app client does not reveal whether an account exists', () => {
+    apiTemplate.hasResourceProperties('AWS::Cognito::UserPoolClient', {
+      PreventUserExistenceErrors: 'ENABLED',
+    });
+  });
+
   test('an email change only takes effect after the new address is verified', () => {
     // Every API identifies users by the email claim, and adjustUserRoles copies
     // the DB role for that email into Cognito groups. Without this setting an

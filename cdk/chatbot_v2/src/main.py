@@ -31,7 +31,7 @@ from concept_tracker import introduce_concepts, discuss_concepts, demonstrate_co
 from mode_selector import select_mode
 from prompt_builder import build_system_prompt, build_tutor_system_prompt, build_completion_retry_prompt, build_completion_prompt
 from retrieval_client import invoke_retrieval, get_bounded_history as get_retrieval_history
-from streaming import stream_response, send_final
+from streaming import stream_response, send_final, set_recipient as set_stream_recipient
 from guardrails import load_guardrail_config, wrap_user_message, handle_guardrail_error, GUARDRAIL_SERVICE_ERROR_MESSAGE
 from flags import GUARDRAIL_FAIL_CLOSED, CACHE_MODULE_METADATA, PARALLEL_EVAL_RETRIEVAL, ASYNC_RDS_PROJECTION, USE_CONVERSE_STREAMING
 from history import load_chat_history, get_bounded_history, persist_message_pair, MAX_PROMPT_TURNS
@@ -534,6 +534,13 @@ def _caller_email(event) -> str:
     return authorizer.get("email") or ""
 
 
+def _caller_id(event) -> str:
+    """The caller's Cognito sub from the API Gateway authorizer, or "" if absent."""
+    request_context = (event or {}).get("requestContext") or {}
+    authorizer = request_context.get("authorizer") or {}
+    return authorizer.get("userId") or ""
+
+
 @logger.inject_lambda_context(clear_state=True)
 def handler(event, context):
     """Chatbot V2 Lambda handler — full learning pipeline orchestration."""
@@ -542,6 +549,13 @@ def handler(event, context):
     if event.get("warmup"):
         logger.info("Warm-up ping")
         return {"warmup": True}
+
+    # Every chunk this invocation streams is addressed to the caller; AppSync
+    # delivers it only to a subscriber with the same Cognito sub. Set on every
+    # invocation so a warm environment never reuses the previous caller's id.
+    # Setting it before the access check is safe: whatever is streamed can only
+    # reach the caller themselves.
+    set_stream_recipient(_caller_id(event))
 
     # Bound before the try so the outer except handlers can stream a terminal
     # error (the stream is authoritative; the client renders/aborts from it).

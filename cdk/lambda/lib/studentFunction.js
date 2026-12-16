@@ -1082,6 +1082,21 @@ exports.handler = async (event) => {
           const moduleId = event.queryStringParameters.module_id;
 
           try {
+            // The session must be the caller's own before anything is touched
+            // (IDOR guard by session_id, same as get_messages and
+            // update_session_name). Without it any signed-in user could delete
+            // another student's session.
+            const ownsSession = await verifyStudentOwnsSession(
+              sqlConnection,
+              userEmailAttribute,
+              sessionId
+            );
+            if (!ownsSession) {
+              response.statusCode = 403;
+              response.body = JSON.stringify({ error: "Access denied." });
+              break;
+            }
+
             // Step 1: Get the user ID using the student_email
             const userResult = await sqlConnection`
                   SELECT user_id

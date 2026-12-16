@@ -44,9 +44,17 @@ export const COURSE_EXISTS_MESSAGE =
 
 /** Generate a 16-char access code formatted XXXX-XXXX-XXXX-XXXX (ported). */
 export function generateAccessCode() {
+  // Access codes gate enrolment, so they come from the browser's CSPRNG
+  // (crypto.getRandomValues), not Math.random, whose output can be predicted.
+  // Bytes >= 252 (7 x 36) are discarded so every character is equally likely.
   const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+  const limit = 252
   let code = ""
-  for (let i = 0; i < 16; i++) code += chars.charAt(Math.floor(Math.random() * chars.length))
+  while (code.length < 16) {
+    for (const byte of crypto.getRandomValues(new Uint8Array(32))) {
+      if (byte < limit && code.length < 16) code += chars[byte % chars.length]
+    }
+  }
   return code.match(/.{1,4}/g).join("-")
 }
 

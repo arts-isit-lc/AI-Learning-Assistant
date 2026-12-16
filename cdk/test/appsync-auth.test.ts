@@ -168,3 +168,63 @@ describe("GraphQL schema authorization directives", () => {
     expect(schema).toMatch(/onChatChunk[\s\S]*?@aws_subscribe\(mutations: \["sendChatChunk"\]\)\s*@aws_lambda/);
   });
 });
+
+describe("Per-owner chat stream delivery (onChatChunk resolver)", () => {
+  const resolverPath = path.join(__dirname, "..", "graphql", "resolvers", "onChatChunk.js");
+  const schema = fs.readFileSync(path.join(__dirname, "..", "graphql", "schema.graphql"), "utf8");
+
+  // Load the APPSYNC_JS resolver with stand-ins for @aws-appsync/utils. The
+  // runtime itself was also checked with AppSync's EvaluateCode API.
+  function loadResolver() {
+    const source = fs
+      .readFileSync(resolverPath, "utf8")
+      .replace(/^import .*$/m, "")
+      .replace(/export function/g, "function");
+    const filters: any[] = [];
+    const util = {
+      unauthorized: () => {
+        throw new Error("Unauthorized");
+      },
+      transform: { toSubscriptionFilter: (f: any) => ({ converted: f }) },
+    };
+    const extensions = { setSubscriptionFilter: (f: any) => filters.push(f) };
+    // eslint-disable-next-line @typescript-eslint/no-implied-eval
+    const mod = new Function("util", "extensions", `${source}\nreturn { request, response };`)(util, extensions);
+    return { ...mod, filters };
+  }
+
+  it("filters on the session AND the subscriber's own Cognito sub", () => {
+    const { response, filters } = loadResolver();
+    const result = response({
+      args: { session_id: "s1" },
+      identity: { resolverContext: { userId: "sub-1", email: "a@ubc.ca" } },
+    });
+
+    expect(result).toBeNull();
+    expect(filters).toEqual([
+      { converted: { session_id: { eq: "s1" }, recipient: { eq: "sub-1" } } },
+    ]);
+  });
+
+  it("refuses a subscription with no authorizer identity", () => {
+    const { response, filters } = loadResolver();
+    expect(() => response({ args: { session_id: "s1" }, identity: {} })).toThrow("Unauthorized");
+    expect(() => response({ args: { session_id: "s1" } })).toThrow("Unauthorized");
+    expect(filters).toHaveLength(0);
+  });
+
+  it("is attached to Subscription.onChatChunk with the APPSYNC_JS runtime", () => {
+    const template = createTestStacks().apiTemplate;
+    const resolvers = template.findResources("AWS::AppSync::Resolver", {
+      Properties: { TypeName: "Subscription", FieldName: "onChatChunk" },
+    });
+    const resolver = Object.values(resolvers)[0] as any;
+    expect(resolver).toBeDefined();
+    expect(resolver.Properties.Runtime).toEqual({ Name: "APPSYNC_JS", RuntimeVersion: "1.0.0" });
+  });
+
+  it("declares recipient on the payload type and the publishing mutation", () => {
+    expect(schema).toMatch(/type ChatChunk @aws_iam @aws_lambda \{[\s\S]*?\n  recipient: String\n/);
+    expect(schema).toMatch(/sendChatChunk\(\s*session_id: String!\s*recipient: String/);
+  });
+});

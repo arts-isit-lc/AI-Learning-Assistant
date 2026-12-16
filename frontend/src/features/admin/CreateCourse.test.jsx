@@ -32,6 +32,33 @@ describe("generateAccessCode", () => {
   it("produces a XXXX-XXXX-XXXX-XXXX code", () => {
     expect(generateAccessCode()).toMatch(/^[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}$/)
   })
+
+  it("draws from the browser CSPRNG, never Math.random", () => {
+    const csprng = vi.spyOn(crypto, "getRandomValues")
+    const weak = vi.spyOn(Math, "random")
+    generateAccessCode()
+    expect(csprng).toHaveBeenCalled()
+    expect(weak).not.toHaveBeenCalled()
+    csprng.mockRestore()
+    weak.mockRestore()
+  })
+
+  it("only keeps bytes below 252, so every character is equally likely", () => {
+    // 251 -> index 251 % 36 = 35 ("9"); 252..255 must be skipped.
+    const spy = vi.spyOn(crypto, "getRandomValues").mockImplementation((arr) => {
+      arr.fill(255)
+      arr.fill(251, 16)
+      return arr
+    })
+    expect(generateAccessCode()).toBe("9999-9999-9999-9999")
+    spy.mockRestore()
+  })
+
+  it("produces distinct codes using every character", () => {
+    const codes = Array.from({ length: 2000 }, () => generateAccessCode())
+    expect(new Set(codes).size).toBe(codes.length)
+    expect(new Set(codes.join("").replace(/-/g, "")).size).toBe(36)
+  })
 })
 
 describe("parseCourseCode", () => {

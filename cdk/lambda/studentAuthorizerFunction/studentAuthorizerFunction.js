@@ -42,7 +42,7 @@ async function initializeConnection() {
 }
 
 exports.handler = async (event) => {
-    console.log("event", event);
+    // Never log the event: authorizationToken is the caller's bearer token.
 
     if (!jwtVerifier) {
         await initializeConnection();

@@ -6,6 +6,8 @@
  * injects the side-effecting bits (the S3 copy function, the sql connection).
  */
 
+const { randomInt } = require("crypto");
+
 // Name of the unique index guaranteeing course_access_code uniqueness (defined
 // in the DB initializer). A 23505 naming this index means the randomly generated
 // access code collided with an existing course's code — the caller regenerates
@@ -21,7 +23,9 @@ function generateAccessCode() {
   const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
   let code = "";
   for (let i = 0; i < 16; i++) {
-    code += chars.charAt(Math.floor(Math.random() * chars.length));
+    // CSPRNG: crypto.randomInt is unpredictable and unbiased (Math.random isn't
+    // safe for a code that gates enrolment).
+    code += chars.charAt(randomInt(chars.length));
   }
   return code.match(/.{1,4}/g).join("-");
 }

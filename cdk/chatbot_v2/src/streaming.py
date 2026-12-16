@@ -42,9 +42,10 @@ def buffer_chunks(token_stream: Iterator[str], chunk_size: int = CHUNK_SIZE) -> 
 
 
 _SEND_MUTATION = '''
-mutation SendChatChunk($session_id: String!, $chunk: String!, $done: Boolean!, $llm_output: String, $blocks: AWSJSON, $session_name: String, $llm_verdict: Boolean, $error: Boolean, $session_state: AWSJSON) {
-    sendChatChunk(session_id: $session_id, chunk: $chunk, done: $done, llm_output: $llm_output, blocks: $blocks, session_name: $session_name, llm_verdict: $llm_verdict, error: $error, session_state: $session_state) {
+mutation SendChatChunk($session_id: String!, $recipient: String, $chunk: String!, $done: Boolean!, $llm_output: String, $blocks: AWSJSON, $session_name: String, $llm_verdict: Boolean, $error: Boolean, $session_state: AWSJSON) {
+    sendChatChunk(session_id: $session_id, recipient: $recipient, chunk: $chunk, done: $done, llm_output: $llm_output, blocks: $blocks, session_name: $session_name, llm_verdict: $llm_verdict, error: $error, session_state: $session_state) {
         session_id
+        recipient
         chunk
         done
         llm_output
@@ -59,6 +60,22 @@ mutation SendChatChunk($session_id: String!, $chunk: String!, $done: Boolean!, $
 
 
 _boto_session = None
+
+# Who the current invocation's stream is for: the caller's Cognito sub. AppSync
+# delivers a chunk only to a subscriber whose own token has this sub (the
+# onChatChunk resolver's filter, graphql/resolvers/onChatChunk.js), so another
+# user who knows the session_id receives nothing. The filter needs the field in
+# the mutation's selection set, which _SEND_MUTATION includes. A module global
+# rather than a parameter because a Lambda environment runs one invocation at a
+# time and the streaming helpers are called from many places, some on worker
+# threads.
+_recipient: str | None = None
+
+
+def set_recipient(user_id: str | None) -> None:
+    """Set the stream recipient for this invocation (None: deliver to no one)."""
+    global _recipient
+    _recipient = user_id or None
 
 
 def _signed_headers(url: str, body: str, credentials=None, region: str | None = None) -> dict:
@@ -91,7 +108,7 @@ def _send(appsync_url: str, session_id: str, chunk: str, done: bool,
         payload = {
             "query": _SEND_MUTATION,
             "variables": {
-                "session_id": session_id, "chunk": chunk, "done": done,
+                "session_id": session_id, "recipient": _recipient, "chunk": chunk, "done": done,
                 "llm_output": llm_output, "blocks": blocks,
                 "session_name": session_name, "llm_verdict": llm_verdict,
                 "error": error, "session_state": json.dumps(session_state) if session_state is not None else None,

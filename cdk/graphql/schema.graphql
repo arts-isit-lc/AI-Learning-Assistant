@@ -19,6 +19,10 @@ type Notification @aws_iam @aws_lambda {
 
 type ChatChunk @aws_iam @aws_lambda {
   session_id: String!
+  # Cognito sub of the user the chatbot is answering. The onChatChunk resolver
+  # (graphql/resolvers/onChatChunk.js) delivers a chunk only to a subscriber
+  # whose own token has this sub, so knowing a session_id isn't enough to watch it.
+  recipient: String
   chunk: String!
   done: Boolean!
   # Final-turn payload (populated only on the terminal done=true message, so the
@@ -36,6 +40,7 @@ type Mutation {
   sendNotification(message: String!, request_id: String!): Notification @aws_iam
   sendChatChunk(
     session_id: String!
+    recipient: String
     chunk: String!
     done: Boolean!
     llm_output: String

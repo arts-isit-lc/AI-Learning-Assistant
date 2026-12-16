@@ -37,6 +37,7 @@
  *   POST   /instructor/finalize_module
  *   POST   /instructor/cleanup_module
  */
+const { randomInt } = require("crypto");
 const { initializeConnection } = require("./lib.js");
 const { instructorHasCourseAccess: sharedInstructorHasCourseAccess } = require("./accessControl.js");
 const { validatePrompt } = require("./validatePrompt.js");
@@ -47,6 +48,11 @@ const DATA_INGESTION_BUCKET = process.env.DATA_INGESTION_BUCKET;
 let { SM_DB_CREDENTIALS, RDS_PROXY_ENDPOINT, REGION } = process.env;
 
 let sqlConnection = global.sqlConnection;
+
+// Canonical UUID text (any version). Ids from request bodies are checked
+// against it before they reach a ::uuid[] cast, which would otherwise fail the
+// whole query with a 500.
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 // Course-scoped instructor routes and the query-string identifier each carries
 // for the target course. Every route listed here is gated by the centralized
@@ -138,11 +144,14 @@ exports.handler = async (event) => {
     return name.toLowerCase().replace(/\s+/g, "_");
   };
 
+  // Course access codes gate enrolment, so they come from a CSPRNG:
+  // crypto.randomInt is cryptographically secure and unbiased. (Math.random's
+  // output can be predicted from earlier values.)
   function generateAccessCode() {
     const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
     let code = "";
     for (let i = 0; i < 16; i++) {
-      code += chars.charAt(Math.floor(Math.random() * chars.length));
+      code += chars.charAt(randomInt(chars.length));
     }
     return code.match(/.{1,4}/g).join("-");
   }
@@ -1694,14 +1703,53 @@ exports.handler = async (event) => {
         if (event.queryStringParameters?.module_id) {
           const { module_id } = event.queryStringParameters;
           const { referenced_file_ids } = JSON.parse(event.body || "{}");
+          if (referenced_file_ids != null && !Array.isArray(referenced_file_ids)) {
+            response.statusCode = 400;
+            response.body = JSON.stringify({ error: "referenced_file_ids must be an array" });
+            break;
+          }
+          const fileIds = [...new Set((referenced_file_ids || []).map(String))];
+          if (fileIds.some((id) => !UUID_PATTERN.test(id))) {
+            response.statusCode = 400;
+            response.body = JSON.stringify({ error: "referenced_file_ids must be file ids" });
+            break;
+          }
           try {
+            // The central guard checked the caller teaches this module's course.
+            // Every referenced file must belong to a module in that SAME course:
+            // the chatbot retrieves from referenced files, so a foreign file id
+            // would expose another course's material. A draft module has no
+            // course yet, so it can't reference anything (the wizard saves
+            // references only after finalize_module).
+            if (fileIds.length > 0) {
+              const sameCourseFiles = await sqlConnection`
+                SELECT mf.file_id
+                FROM "Module_Files" mf
+                JOIN "Course_Modules" cm ON cm.module_id = mf.module_id
+                JOIN "Course_Concepts" cc ON cc.concept_id = cm.concept_id
+                WHERE mf.file_id = ANY(${fileIds}::uuid[])
+                  AND cc.course_id = (
+                    SELECT src_cc.course_id
+                    FROM "Course_Modules" src
+                    JOIN "Course_Concepts" src_cc ON src_cc.concept_id = src.concept_id
+                    WHERE src.module_id = ${module_id}
+                  );
+              `;
+              if (sameCourseFiles.length !== fileIds.length) {
+                response.statusCode = 403;
+                response.body = JSON.stringify({
+                  error: "Referenced files must belong to this module's course",
+                });
+                break;
+              }
+            }
             await sqlConnection`
               DELETE FROM "Module_File_References"
               WHERE source_module_id = ${module_id};
             `;
-            if (referenced_file_ids?.length > 0) {
+            if (fileIds.length > 0) {
               await Promise.all(
-                referenced_file_ids.map(file_id => sqlConnection`
+                fileIds.map(file_id => sqlConnection`
                   INSERT INTO "Module_File_References" (source_module_id, referenced_file_id)
                   VALUES (${module_id}, ${file_id});
                 `)

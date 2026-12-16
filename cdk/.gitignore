@@ -1,6 +1,8 @@
 *.js
 !lambda/**/*.js
 !jest.config.js
+# AppSync JS resolvers are source, not tsc output
+!graphql/resolvers/*.js
 *.d.ts
 node_modules
 

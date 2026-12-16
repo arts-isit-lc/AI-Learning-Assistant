@@ -300,6 +300,11 @@ export class ApiGatewayStack extends cdk.Stack {
       accessTokenValidity: cdk.Duration.hours(1),
       idTokenValidity: cdk.Duration.hours(1),
       refreshTokenValidity: cdk.Duration.hours(24),
+      // Don't reveal which emails have accounts: sign-in for an unknown user
+      // fails like a wrong password, and password reset / code resend for an
+      // unknown user behave as if a code was sent. (Self-sign-up still reports
+      // "already exists"; Cognito can't hide that while sign-up is open.)
+      preventUserExistenceErrors: true,
     });
 
     this.identityPool = new cognito.CfnIdentityPool(
@@ -2087,6 +2092,17 @@ export class ApiGatewayStack extends cdk.Stack {
         "payload": $util.toJson($context.arguments)
       }`),
       responseMappingTemplate: appsync.MappingTemplate.fromString("$util.toJson($context.result)"),
+    });
+
+    // Subscription.onChatChunk: deliver a session's chunks only to the user the
+    // chatbot is answering. The resolver filters on `recipient` (set by the
+    // chatbot to the caller's Cognito sub) against the subscriber's own sub
+    // from the Lambda authorizer.
+    chatChunkDataSource.createResolver("ResolverOnChatChunk", {
+      typeName: "Subscription",
+      fieldName: "onChatChunk",
+      runtime: appsync.FunctionRuntime.JS_1_0_0,
+      code: appsync.Code.fromAsset("./graphql/resolvers/onChatChunk.js"),
     });
 
     // Add permission to allow main.py Lambda to invoke eventNotification Lambda

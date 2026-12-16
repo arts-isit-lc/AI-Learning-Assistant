@@ -396,3 +396,15 @@ A `pip-audit` of the `requirements.txt` files was clean, but auditing `pip freez
 - The app client's `preventUserExistenceErrors` is off.
 - The undeployed `lambda/getPresignedURL` signs any key; it should be deleted.
 - AppSync subscriptions aren't filtered per session owner; they need a signed-in user and the session UUID.
+
+### Follow-up — 2026-12-15: the Low items are fixed
+All seven items listed under "Still open (Low)" above are closed; details are in `CLAUDE_HISTORY.md` (2026-12-15, "the Low findings ... are fixed").
+- `delete_session` checks ownership.
+- `module_file_references` accepts only files from the module's own course.
+- No Lambda logs its whole event; a guardrail test enforces it.
+- Access codes come from a CSPRNG.
+- `preventUserExistenceErrors` is enabled.
+- `lambda/getPresignedURL` is deleted.
+- Chat streams are delivered only to the session's owner, through an AppSync enhanced subscription filter on a `recipient` set by the chatbot.
+
+**Remaining by design:** self-sign-up still reveals whether an email has an account ("already exists"), which Cognito can't hide while sign-up is open.

@@ -5,7 +5,9 @@ logger = Logger(service="event-notification")
 
 @logger.inject_lambda_context(clear_state=True)
 def lambda_handler(event, context):
-    logger.info("Event received", extra={"event": event})
+    # Don't log the whole event: its request headers carry credentials (the
+    # publisher's SigV4 Authorization header and session token, or a caller's
+    # bearer token). The arguments are logged below.
     try:
         # Extract arguments from the AppSync payload
         arguments = event.get("arguments", {})

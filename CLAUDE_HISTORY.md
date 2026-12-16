@@ -690,3 +690,37 @@ A whole-application review (not just the branch diff) found authorization gaps t
 - `preventUserExistenceErrors` is off.
 - The undeployed `lambda/getPresignedURL` signs any key.
 - The authorizers' module-level `responseStruct` grows per warm invocation.
+
+## 2026-12-15 — Decision: the Low findings from the authorization review are fixed
+
+Follow-up to the entry above. Its seven "still open" items are closed:
+
+- **`delete_session`** runs `verifyStudentOwnsSession` (authorizer email) before any write and returns 403 otherwise.
+- **`PUT module_file_references`:**
+  - Every referenced file must belong to a module in the source module's course. One query checks it, and on any mismatch nothing changes (403).
+  - A draft module has no course, so it can only clear its references. Both UI flows save references after `finalize_module`.
+  - Ids must be UUIDs (400) before the `::uuid[]` cast; duplicates are dropped.
+- **No Lambda logs its whole event:**
+  - removed: the student authorizer's `console.log("event", event)`, `generatePreSignedURL`'s `log_event=True`, and `eventNotification`'s event dump, whose AppSync request headers include the publisher's SigV4 header and session token
+  - API Gateway data tracing and AppSync verbose content were already off
+  - `cdk/test/security-guardrails.test.ts` fails if any of these patterns returns; it was checked against the old files
+  - Tokens already in the logs expired within an hour (ID tokens last 1 h; refresh tokens were never logged)
+- **Access codes use a CSPRNG:** `crypto.randomInt` in `instructorFunction` and `duplicateHelpers`, and `crypto.getRandomValues` with rejection sampling (bytes < 252) in the admin UI.
+- **`preventUserExistenceErrors: true`** on the app client (in-place update):
+  - Sign-in with an unknown email fails like a wrong password.
+  - Password reset and code resend act as if a code was sent.
+  - Login.jsx shows Cognito's message, so no UI change was needed.
+  - **Accepted residual:** sign-up still says an account exists (Cognito can't hide that while self-sign-up is open).
+- **`lambda/getPresignedURL` deleted** (never deployed). Old mentions under `docs/completed-work` are left as history.
+- **AppSync chat streams are per owner.**
+  - The chatbot sets `recipient` on every chunk to the caller's Cognito sub (authorizer `userId`), set at the start of every invocation.
+  - A JS resolver on `Subscription.onChatChunk` (`cdk/graphql/resolvers/onChatChunk.js`) adds an enhanced subscription filter: `session_id = arg AND recipient = the subscriber's sub` (from the Lambda authorizer's `resolverContext`).
+  - Someone who knows another session's id receives nothing. No database lookup is needed, and the recipient can be set before the access check because it only ever matches the caller.
+  - The mutation must select `recipient`, because the filter reads the mutation's selection set.
+  - Checked with AppSync's EvaluateCode API in dev (stateless): the runtime accepts the code, builds one filter group with both conditions, and returns Unauthorized without an identity.
+  - `onNotify` is unchanged: its `request_id` is a `crypto.randomUUID()` known only to the requesting browser.
+- **Found while verifying:** `cdk/.gitignore` ignores `*.js` outside `lambda/`, so the resolver file would never have been committed. A clean clone would then have failed to synthesize. An exception was added: `!graphql/resolvers/*.js`.
+
+**Verification:** CDK 58 suites / 555 tests; `tsc` clean. Python: all Lambda folders, chatbot (317) and sqsTrigger (9) pass. Frontend: 117 files / 679 tests, lint 0 errors, build OK. Offline dev synth against the previous commit: the only changes are the new resolver, the schema, `PreventUserExistenceErrors: ENABLED`, and code-only updates to the edited Lambdas. DBFlowStack doesn't change.
+
+**Deploy note:** while the stacks deploy, the chatbot and the AppSync schema update at different times. A new chatbot against the old schema gets "unknown argument recipient"; an old chatbot against the new filter has its chunks dropped. For those few minutes, replies arrive only through the POST response, or show the retry banner on turns longer than 29 s. Logs show "AppSync refused chat chunk". It clears when both stacks finish.
