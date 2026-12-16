@@ -634,6 +634,23 @@ _INSERT_RETRIEVAL_UNITS_SQL = """INSERT INTO retrieval_units
                     module_id = EXCLUDED.module_id"""
 
 
+def _insert_retrieval_units(cur: Any, batch: list[tuple]) -> None:
+    """One multi-row INSERT for up to _INSERT_BATCH_SIZE rows.
+
+    Saves a proxy round trip and statement overhead per row; most of the
+    per-row cost is the HNSW index update, which batching can't remove
+    (CLAUDE_HISTORY.md, 2026-12-15). retrieval_ids are UUID4s, so no statement
+    touches one row twice (which ON CONFLICT DO UPDATE would reject). The
+    caller's transaction also holds the DELETE: a failure rolls back both.
+    """
+    cur.execute(
+        _INSERT_RETRIEVAL_UNITS_SQL.format(
+            rows=",\n                          ".join([_RETRIEVAL_UNIT_ROW] * len(batch))
+        ),
+        [value for row in batch for value in row],
+    )
+
+
 def _store_in_pgvector(
     retrieval_units: list[RetrievalUnit],
     course_id: str,
@@ -723,7 +740,11 @@ def _store_in_pgvector(
         )
 
         # Insert each unit with embedding
-        rows: list[tuple] = []
+        # Rows are built one batch at a time: each carries its vector as ~20 KB
+        # of text, and building them all first added ~250 MB at peak for a
+        # 939-page PDF (CLAUDE_HISTORY.md, 2026-12-15).
+        inserted = 0
+        batch: list[tuple] = []
         for unit in units_with_embeddings:
             embedding = unit.metadata.get("embedding", [])
             if not embedding:
@@ -744,7 +765,7 @@ def _store_in_pgvector(
 
             embedding_str = f"[{','.join(str(v) for v in embedding)}]"
 
-            rows.append((
+            batch.append((
                 unit.retrieval_id,
                 unit.parent_element_id,
                 clean_embedding_text,
@@ -758,22 +779,13 @@ def _store_in_pgvector(
                 module_id,
             ))
 
-        # Multi-row INSERTs, _INSERT_BATCH_SIZE rows each, to save a proxy
-        # round trip and statement overhead per row. Most of the per-row cost
-        # is the HNSW index update, which batching can't remove
-        # (CLAUDE_HISTORY.md, 2026-12-15).
-        # retrieval_ids are UUID4s, so no statement touches one row twice
-        # (which ON CONFLICT DO UPDATE would reject). Same transaction as the
-        # DELETE above: a failure still rolls everything back.
-        for start in range(0, len(rows), _INSERT_BATCH_SIZE):
-            batch = rows[start:start + _INSERT_BATCH_SIZE]
-            cur.execute(
-                _INSERT_RETRIEVAL_UNITS_SQL.format(
-                    rows=",\n                          ".join([_RETRIEVAL_UNIT_ROW] * len(batch))
-                ),
-                [value for row in batch for value in row],
-            )
-        inserted = len(rows)
+            if len(batch) == _INSERT_BATCH_SIZE:
+                _insert_retrieval_units(cur, batch)
+                inserted += len(batch)
+                batch = []
+        if batch:
+            _insert_retrieval_units(cur, batch)
+            inserted += len(batch)
 
         conn.commit()
         cur.close()
@@ -864,6 +876,59 @@ def _update_processing_status(file_id: str, module_id: str, chunk_count: int) ->
         logger.exception("Failed to update processing_status (best-effort)", extra={"file_id": file_id})
 
 
+# Topic extraction reads at most this many characters (one Haiku call). A
+# longer document gives its opening (title, contents, introduction) plus
+# _TOPIC_EXCERPTS excerpts spread evenly across the rest. Reading only the
+# first 15,000 characters described just the first 5-8 pages of a long
+# document (CLAUDE_HISTORY.md, 2026-12-15).
+_TOPIC_TEXT_BUDGET = 15000
+_TOPIC_OPENING_CHARS = 5000
+_TOPIC_EXCERPTS = 10
+_TOPIC_EXCERPT_SEPARATOR = "\n\n[...]\n\n"
+
+
+def _topic_sample_text(enriched_elements: list[Any]) -> tuple[str, int]:
+    """The text topic extraction reads (at most _TOPIC_TEXT_BUDGET characters),
+    and the length of the document's whole text.
+
+    Elements are put back in document order first: cached elements come
+    before the rest in the enriched list. Fallback descriptions ("Image from
+    page 3") are skipped; they say nothing about the subject.
+    """
+    def location(elem: Any) -> tuple[int, int]:
+        prov = getattr(elem, "provenance", None)
+        if prov is None:
+            return (0, 0)
+        return (prov.page_num or prov.slide_num or 0, prov.position_index or 0)
+
+    texts = [
+        elem.embedding_text.strip()
+        for elem in sorted(enriched_elements, key=location)
+        if elem.embedding_text and elem.embedding_text.strip()
+        and not getattr(elem, "is_fallback", False)
+    ]
+    full = "\n\n".join(texts)
+    if len(full) <= _TOPIC_TEXT_BUDGET:
+        return full, len(full)
+
+    opening = full[:_TOPIC_OPENING_CHARS]
+    rest = full[_TOPIC_OPENING_CHARS:]
+    excerpt_len = (
+        (_TOPIC_TEXT_BUDGET - _TOPIC_OPENING_CHARS) // _TOPIC_EXCERPTS
+        - len(_TOPIC_EXCERPT_SEPARATOR)
+    )
+    step = len(rest) // _TOPIC_EXCERPTS
+    excerpts = []
+    for i in range(_TOPIC_EXCERPTS):
+        start = i * step
+        # Start at a word boundary when one is near.
+        space = rest.find(" ", start, start + 100)
+        if space != -1:
+            start = space + 1
+        excerpts.append(rest[start:start + excerpt_len].strip())
+    return _TOPIC_EXCERPT_SEPARATOR.join([opening, *excerpts]), len(full)
+
+
 def _extract_and_store_topics(
     enriched_elements: list,
     file_id: str,
@@ -891,21 +956,12 @@ def _extract_and_store_topics(
         logger.warning("Cannot extract topics: DB not configured")
         return
 
-    # Collect text content from enriched elements (cap at 15000 chars for Haiku)
-    text_parts = []
-    total_chars = 0
-    max_chars = 15000
-
-    for elem in enriched_elements:
-        if elem.embedding_text and total_chars < max_chars:
-            text_parts.append(elem.embedding_text)
-            total_chars += len(elem.embedding_text)
-
-    if not text_parts:
+    # Text for Haiku: the whole document if it fits the budget, else its
+    # opening plus excerpts from throughout (_topic_sample_text).
+    full_text, total_chars = _topic_sample_text(enriched_elements)
+    if not full_text:
         logger.warning("No text content for topic extraction", extra={"file_id": file_id})
         return
-
-    full_text = "\n\n".join(text_parts)[:max_chars]
 
     # Call Haiku for topic extraction
     extraction_prompt = """Analyze this educational document and extract the core subject matter.
@@ -921,6 +977,9 @@ Exclude:
 - Examples and case studies (unless they ARE the topic)
 - Citations, references, and bibliographic entries
 - Administrative content (syllabus logistics, grading policies)
+
+A long document is given as its opening followed by excerpts from throughout,
+separated by [...]. Base the topics on all of it, not just the opening.
 
 Return ONLY a valid JSON object (no markdown, no explanation):
 {
@@ -981,11 +1040,12 @@ Document text:
 
         if "confidence" not in parsed or not isinstance(parsed.get("confidence"), (int, float)):
             parsed["confidence"] = 0.85
-        parsed["coverage"] = 1.0 if total_chars <= max_chars else round(max_chars / total_chars, 2)
+        # Share of the document's text the model saw.
+        parsed["coverage"] = 1.0 if total_chars <= _TOPIC_TEXT_BUDGET else round(_TOPIC_TEXT_BUDGET / total_chars, 3)
         parsed["extracted_at"] = datetime.now(timezone.utc).isoformat()
         parsed["model"] = "us.anthropic.claude-haiku-4-5-20251001-v1:0"
         parsed["version"] = 2
-        parsed["extraction_method"] = "full_document" if total_chars <= max_chars else "sampled_document"
+        parsed["extraction_method"] = "full_document" if total_chars <= _TOPIC_TEXT_BUDGET else "sampled_document"
 
         # Write to Module_Files.metadata
         secrets_client = boto3.client("secretsmanager")

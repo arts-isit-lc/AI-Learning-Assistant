@@ -586,3 +586,50 @@ The **HNSW index update dominates**, and batching can't remove it. On dev's t4g.
 - **Fewer, larger chunks.** This PDF produced 12,460 units at about 45 tokens each, essentially one per PDF text block. Merging adjacent blocks to a typical RAG chunk size would cut both embedding calls (requests/min is the binding quota) and HNSW inserts several-fold. But it changes retrieval granularity and answer quality, so it needs the eval harness first.
 - **A larger database instance.** Prod is t3.medium (t4g.small after the P2.1 rebuild), so prod storage times will differ from dev's micro.
 - **Parallel insert connections** are rejected: they would give up the single DELETE+INSERT transaction that keeps a file's existing vectors when a write fails (H5).
+
+## 2026-12-15 — Finding: topic suggestions work in dev; second large-PDF run timings; storage is index-I/O-bound on dev's micro instance
+
+**Topic extraction and suggestions work in dev:**
+- Both uploads of the 939-page PDF stored 5 topics and 5 objectives in `Module_Files.metadata.topic_extraction`. Topics are written before `complete`, so the wizard never asks too early.
+- `generate_topics` returned them both times (`direct-passthrough`, 1 file). The 22:48 call came 11 s after the status-API fix let the open wizard see `complete`.
+- The two runs gave somewhat different topics, as LLM output will.
+
+**Issues found in the code, not yet seen in dev:**
+- `generateTopics.js` returns `processing` until *every* file in the module has topics. A `failed` file, or a completed file whose best-effort topic extraction failed, therefore blocks the module's suggestions for good. Failures are more common now: the page limit, and enrichment's dead-letter path.
+- The wizard asks only once (`autoGenRef`) and counts `timed_out` as finished. A file still running when the 30-minute wizard timeout passes gets one early request, which returns `processing` and is never retried.
+- Extraction reads only the first 15,000 characters (about 5–8 pages). It worked here because the table of contents is at the front; a long document without one gets topics from its opening pages only.
+
+**Second dev run, same PDF, with 12 vision workers, 6 embedding workers, parallel uploads and batched inserts:**
+
+| Stage | First run | Second run |
+|---|---|---|
+| Ingestion | 302.8 s | 284.3 s |
+| Image upload | ~27 s | 3.6 s |
+| Vision | 85 s | 42.8 s |
+| Embeddings | 350.8 s | 107.8 s |
+| Storage | 284.7 s | **342.2 s** |
+| Enrichment total | 730.8 s | 502.3 s (56% of 900) |
+| Upload to complete | 17.3 min | 13.2 min |
+
+- **Embeddings were mostly cache hits:** only 296 Titan calls; 12,164 units came from the DynamoDB embedding cache because the text was identical. 107.8 s is therefore the re-upload speed; new content should take about 235 s at 6 workers (estimate).
+- **Storage got slower** because the table now held the first run's 12,460 rows too. Read IOPS were 180–274 (27–119 on the first run), with about 106–111 MB of freeable memory: the HNSW index no longer fits in t4g.micro's memory. Batching can't help with that. It supports the P2.1 risk "HNSW index doesn't fit"; check index size against the planned instance class.
+- **Regression:** enrichment's peak memory rose to 1,018 MB (from 714). The batched insert builds every row's vector string (about 20 KB each, about 250 MB) before inserting; building each batch as it's sent would avoid that.
+
+## 2026-12-15 — Decision: topic suggestions skip failed files; the wizard waits for real completion; topics sample the whole document; inserts built per batch
+
+Fixes the issues in the previous finding. Implemented on `dev`, not yet deployed.
+
+- **`generateTopics.js`:**
+  - Waits (`processing`) only while a file is `pending`, `processing`, `ingesting` or `enriching`. Topics come from the other files.
+  - A `failed` file, or one without `topic_extraction` (extraction is best-effort), is skipped and logged, and its topics are ignored. If no file has topics, it returns `no_topics`; the wizard and EditModule ignore any response without topics.
+  - New tests in `cdk/test/generate-topics.test.ts`; 5 of the 7 fail on the old code.
+- **The wizard's `shouldAutoGenerate`:** only `complete` and `failed` count as finished; `timed_out` ("Still processing") doesn't. Those files are still polled, and the backend always ends at `complete` or `failed`.
+- **Topic extraction reads the whole document within the same 15,000-character budget.**
+  - A short document is used whole. A longer one gives its first 5,000 characters plus 10 excerpts spread evenly across the rest, separated by `[...]`; the prompt says so.
+  - Elements are sorted back into document order by page and position, because `_enrich_with_cache` returns cached elements first. Fallback image text ("Image from page 3") is skipped.
+  - `coverage` now uses the real document length (the old counter stopped counting at the budget), and `extraction_method` is `sampled_document` for long documents.
+  - **Performance:** sampling the real 939-page PDF (12,586 blocks, 2.56M characters) takes 5 ms. Haiku's input is unchanged at 15,000 characters or fewer, so latency and cost are unchanged.
+  - **Caught in testing:** the first version left `coverage` reading removed variables, a `NameError` that the best-effort handler would have swallowed, losing every file's topics. An existing test caught it.
+- **`_store_in_pgvector` builds rows one batch at a time.** Measured on Postgres 17 + pgvector, 3,000 units: the extra Python memory peak fell from 63 MB to 3 MB, about 260 MB less for 12,460 units, at the same time (7.2 s). The real-database correctness checks still pass.
+
+**Not addressed:** the wizard generates topics once. If an instructor uploads another file after the first suggestions, that file's topics aren't suggested automatically.

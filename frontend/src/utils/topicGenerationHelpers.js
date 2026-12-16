@@ -1,5 +1,11 @@
 /**
  * Determines whether auto-generation should be triggered.
+ *
+ * "timed_out" ("Still processing") isn't final: the poller keeps polling those
+ * files, and the backend always ends at complete or failed. Treating it as
+ * final asked once, too early, and never asked again (CLAUDE_HISTORY.md,
+ * 2026-12-15).
+ *
  * @param {Object} trackedFiles - Map of fileId -> { status: string }
  * @returns {boolean} true when all files are terminal AND at least one is "complete"
  */
@@ -7,7 +13,7 @@ export function shouldAutoGenerate(trackedFiles) {
   const entries = Object.values(trackedFiles);
   if (entries.length === 0) return false;
 
-  const terminalStatuses = ["complete", "failed", "timed_out"];
+  const terminalStatuses = ["complete", "failed"];
   const allTerminal = entries.every((f) => terminalStatuses.includes(f.status));
   const hasComplete = entries.some((f) => f.status === "complete");
 

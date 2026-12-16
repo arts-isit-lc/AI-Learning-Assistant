@@ -150,3 +150,51 @@ class TestExtractAndStoreTopics:
             assert "WHERE file_id = %s" in sql
             assert "filename" not in sql, "must not match on the filename column"
             assert _UUID in params
+
+    def test_long_document_is_sampled_within_the_budget(self, monkeypatch):
+        # CLAUDE_HISTORY.md, 2026-12-15: topics come from the whole document,
+        # still in one Haiku call of at most _TOPIC_TEXT_BUDGET characters.
+        from ..models.data_models import Provenance
+
+        recorder: list[tuple] = []
+        _patch_db(monkeypatch, recorder, rowcount=1, fetchone_result=(None,))
+        sent: list[str] = []
+
+        def fake_client(service, *a, **k):
+            if service != "bedrock-runtime":
+                return _fake_secrets_client()
+            bedrock = MagicMock()
+
+            def invoke_model(**kwargs):
+                sent.append(json.loads(kwargs["body"])["messages"][0]["content"])
+                body = MagicMock()
+                body.read.return_value = json.dumps(
+                    {"content": [{"text": json.dumps({"topics": ["Graphs"], "learning_objectives": []})}]}
+                )
+                return {"body": body}
+
+            bedrock.invoke_model.side_effect = invoke_model
+            return bedrock
+
+        monkeypatch.setattr(handler_module, "boto3", SimpleNamespace(client=fake_client))
+        elements = [
+            SimpleNamespace(
+                embedding_text=f"Page {p}: graph theory section {p}. " * 30,
+                provenance=Provenance(page_num=p, position_index=0),
+            )
+            for p in range(1, 401)
+        ]
+
+        handler_module._extract_and_store_topics(elements, _UUID, "module-9")
+
+        import re
+
+        [prompt] = sent
+        document_text = prompt.split("Document text:\n", 1)[1]
+        assert len(document_text) <= handler_module._TOPIC_TEXT_BUDGET
+        pages = [int(n) for n in re.findall(r"Page (\d+):", document_text)]
+        assert min(pages) == 1 and max(pages) > 350  # opening through the end
+        update = next(p for s, p in recorder if s.lstrip().startswith("UPDATE"))
+        stored = json.loads(update[0])["topic_extraction"]
+        assert stored["extraction_method"] == "sampled_document"
+        assert 0 < stored["coverage"] < 0.2

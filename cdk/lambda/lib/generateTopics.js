@@ -18,6 +18,9 @@ const MAX_RETRIES = 3;
 
 const bedrockClient = new BedrockRuntimeClient({ region: REGION });
 
+// A file in one of these states may still get topics; generation waits for it.
+const IN_PROGRESS_STATUSES = new Set(["pending", "processing", "ingesting", "enriching"]);
+
 /**
  * Generate consolidated module topics from per-file extraction results.
  *
@@ -32,7 +35,7 @@ async function generateModuleTopics(moduleId, sqlConnection) {
 
   // 1. Query all Module_Files for this module
   const files = await sqlConnection`
-    SELECT file_id, filename, filetype, metadata
+    SELECT file_id, filename, filetype, metadata, processing_status
     FROM "Module_Files"
     WHERE module_id = ${moduleId};
   `;
@@ -44,15 +47,25 @@ async function generateModuleTopics(moduleId, sqlConnection) {
     };
   }
 
-  // 2. Check completion status and collect topics
+  // 2. Wait while any file is still being processed, and collect the topics of
+  //    the rest. A failed file never gets topics, and a completed file can lack
+  //    them (extraction is best-effort): both are skipped. Waiting for them
+  //    kept the module at "processing" for good (CLAUDE_HISTORY.md, 2026-12-15).
   const totalFiles = files.length;
+  let filesInProgress = 0;
   let filesWithTopics = 0;
+  const skippedFileIds = [];
   const allTopics = [];
   const allObjectives = [];
   const sourceFileIds = [];
   const sourceFileEtags = {};
 
   for (const file of files) {
+    if (IN_PROGRESS_STATUSES.has(file.processing_status)) {
+      filesInProgress++;
+      continue;
+    }
+
     let metadata = file.metadata;
 
     // Handle case where metadata is returned as a JSON string instead of object
@@ -64,24 +77,41 @@ async function generateModuleTopics(moduleId, sqlConnection) {
       }
     }
 
-    if (metadata && metadata.topic_extraction && metadata.topic_extraction.topics && metadata.topic_extraction.topics.length > 0) {
+    const extraction = metadata && metadata.topic_extraction;
+    if (file.processing_status !== "failed" && extraction && extraction.topics && extraction.topics.length > 0) {
       filesWithTopics++;
-      allTopics.push(...metadata.topic_extraction.topics);
-      if (metadata.topic_extraction.learning_objectives) {
-        allObjectives.push(...metadata.topic_extraction.learning_objectives);
+      allTopics.push(...extraction.topics);
+      if (extraction.learning_objectives) {
+        allObjectives.push(...extraction.learning_objectives);
       }
       sourceFileIds.push(String(file.file_id));
-      if (metadata.topic_extraction.s3_etag) {
-        sourceFileEtags[String(file.file_id)] = metadata.topic_extraction.s3_etag;
+      if (extraction.s3_etag) {
+        sourceFileEtags[String(file.file_id)] = extraction.s3_etag;
       }
+    } else {
+      skippedFileIds.push(String(file.file_id));
     }
   }
 
-  // 3. If not all files have completed extraction, return processing status
-  if (filesWithTopics < totalFiles) {
+  // 3. If any file is still being processed, return processing status
+  if (filesInProgress > 0) {
     return {
       statusCode: 200,
       body: { status: "processing", ready: filesWithTopics, total: totalFiles },
+    };
+  }
+
+  if (skippedFileIds.length > 0) {
+    console.warn("generate_topics: skipped files without topics (failed, or extraction failed)", {
+      moduleId,
+      skippedFileIds,
+    });
+  }
+
+  if (filesWithTopics === 0) {
+    return {
+      statusCode: 200,
+      body: { status: "no_topics", topics: [], learning_objectives: [], skipped: skippedFileIds.length },
     };
   }
 
